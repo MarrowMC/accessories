@@ -1003,17 +1003,23 @@ priv fn write_entity_acc_slot(
     si: u64,
     is_cos: bool,
     new_st: AccessoryStack,
-) needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+) -> bool needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let prev_h: EntityHolder = entity_holder_clone(st.server_holders.holders[hi])
     if is_cos {
         st.server_holders.holders[hi].containers[ci].cosmetics[si] = new_st
     } else {
         st.server_holders.holders[hi].containers[ci].items[si] = new_st
+    }
+    if !holder_change_fits_save(mut st.mcp1, prev_h, st.server_holders.holders[hi]) {
+        st.server_holders.holders[hi] = move prev_h
+        return false
     }
     st.server_holders.holders[hi].rev += 1u64
     st.server_holders.holders[hi].dirty = true
     let dim: i32 = marrow.WorldRead.player_dim(tpid)
     let pos: marrow.Vec3d = marrow.WorldRead.player_pos(tpid)
     commit_holder_change(mut st, hi, tpid, tpid, true, true, dim, pos, true)
+    true
 }
 
 priv fn read_block_slot(
@@ -1170,7 +1176,10 @@ pub fn exec_extra_command(
             }
             match build_cmd_stack(mut st, item_id, comp_snbt, count) {
                 .Ok(ns) => {
-                    write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ns)
+                    if !write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ns) {
+                        send_feedback(sender_id, true, ITEM_TOO_LARGE_MSG)
+                        return
+                    }
                     send_feedback(sender_id, false, "Set $path to ${count}x $item_id.")
                 },
                 .Err(e) => send_feedback(sender_id, true, e),
@@ -1189,7 +1198,10 @@ pub fn exec_extra_command(
             }
             match maybe_modify_stack(mut st, copied, modifier) {
                 .Ok(ms) => {
-                    write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ms)
+                    if !write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ms) {
+                        send_feedback(sender_id, true, ITEM_TOO_LARGE_MSG)
+                        return
+                    }
                     send_feedback(sender_id, false, "Copied $src_path to $path.")
                 },
                 .Err(e) => send_feedback(sender_id, true, e),
@@ -1209,7 +1221,10 @@ pub fn exec_extra_command(
             }
             match maybe_modify_stack(mut st, copied, modifier) {
                 .Ok(ms) => {
-                    write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ms)
+                    if !write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ms) {
+                        send_feedback(sender_id, true, ITEM_TOO_LARGE_MSG)
+                        return
+                    }
                     send_feedback(sender_id, false, "Copied block ($sx, $sy, $sz) slot $src_slot to $path.")
                 },
                 .Err(e) => send_feedback(sender_id, true, e),
@@ -1276,7 +1291,10 @@ pub fn exec_extra_command(
             }
             match maybe_modify_stack(mut st, cur, modifier) {
                 .Ok(ms) => {
-                    write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ms)
+                    if !write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ms) {
+                        send_feedback(sender_id, true, ITEM_TOO_LARGE_MSG)
+                        return
+                    }
                     send_feedback(sender_id, false, "Modified slot $path.")
                 },
                 .Err(e) => send_feedback(sender_id, true, e),
@@ -1538,6 +1556,14 @@ pub fn on_service_call(
     st_handle_service_call(mut sl[0u64], caller_slot, caller_caps, op, req)
 }
 
+/// Finds the holder whose UUID starts the payload of a per-entity API request.
+priv fn api_req_holder(st: LiveState, req: [u8]) -> Option<u64> {
+    let p: u64 = 1u64
+    let .Some(uhi) = br_u64(req, mut p) else { return .None }
+    let .Some(ulo) = br_u64(req, mut p) else { return .None }
+    holder_store_find(st.server_holders, Uuid128 { hi: uhi, lo: ulo })
+}
+
 priv fn st_handle_service_call(
     mut st: LiveState,
     caller_slot: u32,
@@ -1562,10 +1588,26 @@ priv fn st_handle_service_call(
         )
     }
 
+    let set_prev: Option<EntityHolder> = if op == API_OP_SET_SLOT && allow_write {
+        match api_req_holder(st, req) {
+            .Some(hi) => .Some(entity_holder_clone(st.server_holders.holders[hi])),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
     let resp: Vec<u8> = handle_api_call(
         mut st.server_holders, st.registry, mut st.validators, mut st.comps,
         keep_acc, caller_slot, allow_write, op, req,
     )
+    if move set_prev is .Some(prev_h) {
+        if api_req_holder(st, req) is .Some(hi) {
+            if !holder_change_fits_save(mut st.mcp1, prev_h, st.server_holders.holders[hi]) {
+                st.server_holders.holders[hi] = move prev_h
+                return [API_VERSION, API_STATUS_DENIED, 0u8]
+            }
+        }
+    }
     if is_mutating && allow_write && resp.len() >= 2u64 && resp[1u64] == API_STATUS_OK {
         if op == API_OP_REGISTER_SPEC {
             st.client_render_dirty = true
@@ -1853,6 +1895,12 @@ priv fn st_on_entity_interact(
         st.registry, st.config.content, st.validators, st.comps, ctx, .MustNotCrouch,
     )
     if !out.changed { return }
+    if !holder_change_fits_save(mut st.mcp1, prev_h, st.server_holders.holders[hi]) {
+        st.server_holders.holders[hi] = move prev_h
+        marrow.Core.cancel_event()
+        send_feedback(pid, true, ITEM_TOO_LARGE_MSG)
+        return
+    }
     if !commit_player_inv(pid, before.view_of(), after.view_of()) {
         st.server_holders.holders[hi] = move prev_h
         return
@@ -1934,9 +1982,14 @@ priv fn st_on_dispense(
         if !evicted.is_empty() {
             spawn_drops(mut st.mcp1, ev.dim, einfo.pos, evicted.view_of())
         }
+        let prev_h: EntityHolder = entity_holder_clone(st.server_holders.holders[hi])
         if attempt_equip_from_dispenser(
             stack, mut st.server_holders.holders[hi], st.registry, st.config.content, st.validators, st.comps, ctx,
         ) is .Some(snd) {
+            if !holder_change_fits_save(mut st.mcp1, prev_h, st.server_holders.holders[hi]) {
+                st.server_holders.holders[hi] = move prev_h
+                continue
+            }
             let rem_c: u32 = ev.count - 1u32
             let _ = if rem_c == 0u32 {
                 marrow.WorldWrite.dispense_set_result(0u64, 0u32, 0u32)

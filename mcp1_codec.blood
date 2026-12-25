@@ -27,6 +27,9 @@ pub const ACC_COMP_WIRE_VER: u8 = 1u8
 /// Maximum `MCP1` payload cached per unique `meta_id` (32 KiB keeps `.msav` and `S2C` well under 60 KiB).
 pub const MAX_CACHED_MCP1_BYTES: u64 = 32_768u64
 
+/// Maximum `MCP1` bytes saved per holder, so that one holder always fits in one `.msav` blob.
+pub const MAX_SAVED_MCP1_BYTES: u64 = 48_000u64
+
 /// Maximum unique `MCP1` entries retained in `Mcp1Cache`.
 pub const MAX_MCP1_CACHE_ENTRIES: u64 = 1024u64
 
@@ -300,6 +303,36 @@ pub fn mcp1_collect_for_holder(
     out
 }
 
+/// Counts the stacks in `h` whose component data does not fit in the save, so they would be gone after a reload.
+pub fn holder_unsaved_stacks(mut cache: Mcp1Cache, h: EntityHolder) -> u32 needs { marrow.WorldRead } {
+    let saved: Vec<SavedMcp1Entry> = mcp1_collect_for_holder(mut cache, h)
+    let n: u32 = 0u32
+    for ci in 0u64..h.containers.len() {
+        for si in 0u64..h.containers[ci].items.len() {
+            if stack_is_unsaved(h.containers[ci].items[si], saved.view_of()) { n += 1u32 }
+        }
+        for si in 0u64..h.containers[ci].cosmetics.len() {
+            if stack_is_unsaved(h.containers[ci].cosmetics[si], saved.view_of()) { n += 1u32 }
+        }
+    }
+    n
+}
+
+priv fn stack_is_unsaved(st: AccessoryStack, saved: [SavedMcp1Entry]) -> bool {
+    if stack_is_empty(st) || st.meta_id == 0u32 || stack_is_meta_unresolved(st) { return false }
+    for i in 0u64..saved.len() {
+        if saved[i].meta_id == st.meta_id { return false }
+    }
+    true
+}
+
+/// Returns `false` when the change from `prev` to `next` puts on a stack that cannot be saved. Taking off
+/// or moving one that is already worn stays possible.
+pub fn holder_change_fits_save(mut cache: Mcp1Cache, prev: EntityHolder, next: EntityHolder) -> bool needs { marrow.WorldRead } {
+    let n: u32 = holder_unsaved_stacks(mut cache, next)
+    n == 0u32 || n <= holder_unsaved_stacks(mut cache, prev)
+}
+
 priv fn collect_one_mcp1(
     mut cache: Mcp1Cache,
     st: AccessoryStack,
@@ -313,7 +346,7 @@ priv fn collect_one_mcp1(
         if out[i].meta_id == st.meta_id { return }
     }
     if mcp1_export_bytes(mut cache, st.meta_id) is .Some(raw) {
-        if total_bytes + raw.len() + 8u64 <= 48_000u64 {
+        if total_bytes + raw.len() + 8u64 <= MAX_SAVED_MCP1_BYTES {
             total_bytes += raw.len() + 8u64
             out.push(SavedMcp1Entry { meta_id: st.meta_id, bytes: move raw })
         }

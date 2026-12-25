@@ -232,6 +232,90 @@ test "simhost_commands_perm_level_and_dead_player" {
     marrow.sim_close(move sim)
 }
 
+/// Registers `meta_id` with `n` bytes of custom data in the simulated component table.
+priv fn sim_big_meta(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, meta_id: u32, n: u64) {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let data: Vec<u8> = Vec.filled<u8>(n, meta_id.to_u8())
+    component.ComponentPatch.set_key(mut p, "accessories:test_blob", data.view_of())
+    let raw: Vec<u8> = component.encode_patch(p)
+    marrow.sim_set_component_bytes(sim, meta_id, 0u64, raw.view_of())
+}
+
+priv fn put_meta_stack(mut h: EntityHolder, ci: u64, meta_id: u32) {
+    let s: AccessoryStack = stack_of(prim.id_hash_full("minecraft:red_banner"), 1u32, 16u16)
+    s.meta_id = meta_id
+    h.containers[ci].items[0u64] = s
+}
+
+test "holder_change_fits_save_refuses_only_what_is_added" {
+    let sim = marrow.sim_new()
+    sim_big_meta(sim, 11u32, 20_000u64)
+    sim_big_meta(sim, 12u32, 30_000u64)
+    sim_big_meta(sim, 13u32, 40_000u64)
+    let reg: SlotRegistry = build_default_registry([], 1u64)
+    let bound: Vec<u64> = []
+    for i in 0u64..reg.slots.len() { bound.push(i) }
+    let evicted: Vec<AccessoryStack> = []
+    let cache: Mcp1Cache = mcp1_cache_new()
+    provide { marrow.SimHost(sim) } {
+        let none: EntityHolder = entity_holder_new(Uuid128 { hi: 1u64, lo: 2u64 }, prim.id_hash_full("minecraft:player"))
+        let _ = holder_sync_to_slots(mut none, reg, bound.view_of(), mut evicted)
+
+        // One item within the limit fits, two that are too large together do not.
+        let one: EntityHolder = entity_holder_clone(none)
+        put_meta_stack(mut one, 0u64, 11u32)
+        assert holder_change_fits_save(mut cache, none, one)
+        let two: EntityHolder = entity_holder_clone(one)
+        put_meta_stack(mut two, 1u64, 12u32)
+        assert !holder_change_fits_save(mut cache, one, two)
+        // Taking one of them off again is always possible.
+        assert holder_change_fits_save(mut cache, two, one)
+
+        // An item that is too large by itself never fits.
+        let big: EntityHolder = entity_holder_clone(none)
+        put_meta_stack(mut big, 0u64, 13u32)
+        assert !holder_change_fits_save(mut cache, none, big)
+        // Who already wears one can still change other slots.
+        let more: EntityHolder = entity_holder_clone(big)
+        put_meta_stack(mut more, 1u64, 0u32)
+        assert holder_change_fits_save(mut cache, big, more)
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_oversized_item_stays_in_inventory" {
+    let sim = marrow.sim_new()
+    let _eid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let vit: marrow.PlayerVitals = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.max_health = 20.0f32
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+    let h_banner: u64 = prim.id_hash_full("minecraft:red_banner")
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full("minecraft:item"), ["minecraft:air", "minecraft:red_banner"])
+    marrow.sim_add_tag(sim, prim.id_hash_full("minecraft:banners"), resource.key_from_bits(h_banner))
+    sim_big_meta(sim, 13u32, 40_000u64)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        let big: AccessoryStack = stack_of(h_banner, 1u32, 16u16)
+        big.meta_id = 13u32
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_handle(big))
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack_to_handle(stack_of(h_banner, 1u32, 16u16)))
+        let open_pkt: Vec<u8> = encode_c2s(.ScreenOpen { target_entity_bits: 0u64, target_look_entity: false })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, open_pkt.view_of())
+        on_net_c2s()
+        for slot in 0u16..2u16 {
+            let qm: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .PlayerInv { slot: slot }, kind: .QuickMove })
+            marrow.sim_push_packet(sim, chan_c2s(), 1u32, qm.view_of())
+            on_net_c2s()
+            // The large banner stays, the plain one goes to the hat slot.
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, slot)) == (slot == 1u16)
+        }
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
 test "simhost_client_config_screen_two_step_escape_and_hud_render" {
     let sim = marrow.sim_new()
     let _eid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })

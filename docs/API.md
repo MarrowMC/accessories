@@ -43,7 +43,7 @@ Custom slot types, slot groups, entity bindings, and renderers are discovered an
 | `1` | `API_OP_IS_EQUIPPED` | No | Query whether `uuid` has `item_hash` equipped in any primary slot. |
 | `2` | `API_OP_GET_EQUIPPED` | No | Read all non-empty primary (and optionally cosmetic) stacks for `uuid`. |
 | `3` | `API_OP_GET_SLOT` | No | Read one `(slot_hash, index, cosmetic)` stack and visibility flag. |
-| `4` | `API_OP_SET_SLOT` | Yes | Write one `(slot_hash, index, cosmetic)` stack; returns previous stack. |
+| `4` | `API_OP_SET_SLOT` | Yes | Write one `(slot_hash, index, cosmetic)` stack; returns previous stack. Returns `DENIED` when the save cannot hold the component data of the stack. |
 | `5` | `API_OP_LIST_SLOT_TYPES` | No | List `(name_hash, amount, drop_rule)` for every registered `SlotType`. |
 | `6` | `API_OP_ADD_SLOT_MODIFIER` | Yes | Add or replace a slot-count modifier; returns evicted overflow entries. |
 | `7` | `API_OP_REMOVE_SLOT_MODIFIER` | Yes | Remove a slot-count modifier; returns evicted overflow entries. |

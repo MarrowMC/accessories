@@ -861,6 +861,9 @@ pub fn send_session_sync(sess: MenuSession, open: bool) needs { marrow.Net } {
     })
 }
 
+/// Shown when an item carries more component data than the save can hold.
+pub const ITEM_TOO_LARGE_MSG: str = "This item holds too much data to be worn."
+
 /// Sends native per-player system chat feedback (or console output when `player_id == 0`).
 pub fn send_feedback(player_id: u32, is_error: bool, msg: str) needs { marrow.Core, marrow.WorldWrite, marrow.Net } {
     marrow.Core.log(.Info, if is_error { "[Accessories][err] $msg" } else { "[Accessories] $msg" })
@@ -1291,6 +1294,11 @@ priv fn st_on_item_action(
     let prev_holder: EntityHolder = entity_holder_clone(st.server_holders.holders[hi])
     let out: ClickOutcome = st_quick_equip(mut st, hi, mut after.view_of_mut(), hand_slot, is_sneak, is_spec, ctx, ec)
     if !out.changed { return }
+    if out.holder_changed && !holder_change_fits_save(mut st.mcp1, prev_holder, st.server_holders.holders[hi]) {
+        st.server_holders.holders[hi] = move prev_holder
+        send_feedback(pid, true, ITEM_TOO_LARGE_MSG)
+        return
+    }
     if !commit_player_inv(pid, before.view_of(), after.view_of()) {
         st.server_holders.holders[hi] = move prev_holder
         return
@@ -1492,6 +1500,14 @@ priv fn handle_c2s_packet(
                 kind,
             )
             if !out.changed { return }
+            if out.holder_changed && !holder_change_fits_save(mut st.mcp1, prev_holder, st.server_holders.holders[hi]) {
+                st.server_holders.holders[hi] = move prev_holder
+                st.sessions[si].carried = prev_car
+                st.sessions[si].craft = prev_craft
+                st.sessions[si].target_equip = prev_teq
+                send_feedback(pid, true, ITEM_TOO_LARGE_MSG)
+                return
+            }
             if out.entity_equip_changed && !commit_entity_equip(mut st.mcp1, st.sessions[si].target_entity_bits, prev_teq, st.sessions[si].target_equip) {
                 st.server_holders.holders[hi] = move prev_holder
                 st.sessions[si].carried = prev_car
