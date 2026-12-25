@@ -536,6 +536,31 @@ test "simhost_s2c_drain_missing_state_burst_and_tick_sweep" {
     marrow.sim_close(move sim)
 }
 
+test "simhost_invalidate_cache_recomputes_used_slots" {
+    let sim = marrow.sim_new()
+    let h_gold: u64 = prim.id_hash_full("minecraft:gold_nugget")
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full("minecraft:item"), ["minecraft:air", "minecraft:gold_nugget"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "accessories:ring", [h_gold])
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        // The tag of another slot gets an item, as after `/reload` on a remote server.
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "accessories:belt", [h_gold])
+        let pkt: Vec<u8> = encode_s2c(.InvalidateCache { entity_id: 0u32 })
+        marrow.sim_push_packet(sim, chan_s2c(), 0u32, pkt.view_of())
+        on_net_s2c()
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert u64_slice_contains(sl[0u64].catalog.tagged_used_slots.view_of(), prim.id_hash_full("ring"))
+            assert u64_slice_contains(sl[0u64].catalog.tagged_used_slots.view_of(), prim.id_hash_full("belt"))
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
 test "used_slots_follow_item_tags" {
     let sim = marrow.sim_new()
     let h_gold: u64 = prim.id_hash_full("minecraft:gold_nugget")

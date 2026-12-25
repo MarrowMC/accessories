@@ -1959,7 +1959,8 @@ priv fn apply_s2c_packet(mut st: LiveState, move pkt: S2cPacket) needs { marrow.
         },
         .InvalidateCache { entity_id } => {
             if entity_id == 0u32 {
-                st.catalog.tagged_used_slots.clear()
+                // On a remote server only this packet tells the client that item tags changed.
+                st_refresh_used_slots(mut st)
             } else if st.client_clear_eids.len() < 256u64 {
                 st.client_clear_eids.push(entity_id)
             }
