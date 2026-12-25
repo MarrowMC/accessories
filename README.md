@@ -8,7 +8,7 @@ An **unofficial Marrow port** of [Accessories](https://github.com/wisp-forest/ac
 
 ## Status
 
-**`v0.0.1` (105/105 `PARITY.md` rows `done`, 0 `todo`, 0 `blocked`).** Requires Marrow `v0.3.8+` (post-`v0.3.7` `main` `94aee11e+`, `SDK_SCHEMA_HASH = 0x64A2ADAA27C2D0CB`).
+**`v0.0.2` (105/105 `PARITY.md` rows `done`, 0 `todo`, 0 `blocked`).** Requires Marrow `v0.3.9+` (post-`v0.3.8` `main` `40b25370+`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`).
 
 ## Features
 
