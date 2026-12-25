@@ -17,8 +17,10 @@ pub enum ClickTarget {
     Accessory { pub slot_hash: u64, pub index: u32, pub cosmetic: bool }
     /// 2x2 crafting grid input slot (`0..=3`).
     CraftInput { pub slot: u8 }
-    /// 2x2 crafting grid result slot (read-only until server-side craft match lands).
+    /// 2x2 crafting grid result slot (matched server-side via `WorldRead.match_crafting`).
     CraftOutput
+    /// Non-player target `LivingEntity` vanilla equipment slot (`2..=7`: feet..head, body, saddle).
+    EntityEquip { pub equip_slot: u8 }
     /// Click on the dark backdrop outside all panels (drops carried stack).
     Outside
 }
@@ -80,6 +82,12 @@ pub struct MenuSession {
     pub craft: [AccessoryStack; 4]
     /// 2x2 crafting grid preview output slot.
     pub craft_out: AccessoryStack
+    /// Bitmask of usable vanilla equipment slots (`WorldRead.entity_equip_mask`) on a non-player target.
+    pub target_equip_mask: u8
+    /// Snapshot of non-player target vanilla equipment slots `2..=7` (indexed `equip_slot - 2`).
+    pub target_equip: [AccessoryStack; 6]
+    /// Server-resolved display name for a non-player target entity (empty for self).
+    pub target_name: str
     /// `true` if opened with admin/command override on another entity.
     pub admin_override: bool
 }
@@ -104,6 +112,9 @@ pub fn menu_session_new(
         carried: stack_empty()
         craft: [stack_empty(); 4]
         craft_out: stack_empty()
+        target_equip_mask: 0u8
+        target_equip: [stack_empty(); 6]
+        target_name: ""
         admin_override: admin_override
     }
 }
@@ -116,6 +127,8 @@ pub struct ClickOutcome {
     pub holder_changed: bool
     /// `true` if `player_inv` was mutated.
     pub inv_changed: bool
+    /// `true` if `session.target_equip` was mutated (non-player vanilla equipment slot).
+    pub entity_equip_changed: bool
     /// `true` if an accessory was newly equipped (triggers equip sound).
     pub equipped_sound_hash: u64
     /// `true` when `equipped_sound_hash` should play (uses default generic armor sound when `0`).
@@ -132,6 +145,7 @@ pub fn click_outcome_none(reason: ReasonCode) -> ClickOutcome {
         changed: false
         holder_changed: false
         inv_changed: false
+        entity_equip_changed: false
         equipped_sound_hash: 0u64
         play_equip_sound: false
         drops: []
@@ -422,8 +436,11 @@ pub fn apply_menu_click(
             return out
         },
         .CraftOutput => {
-            // Server-side vanilla 2x2 crafting recipe matching awaits `tomsstorage GAP-10`.
+            // Handled via `apply_craft_output_once` alongside live `WorldRead.match_crafting`.
             return out
+        },
+        .EntityEquip { equip_slot } => {
+            return apply_entity_equip_click(mut session, mut player_inv, equip_slot, ctx.is_creative, kind)
         },
         .CraftInput { slot } => {
             let si: u64 = slot.to_u64()
@@ -1361,4 +1378,224 @@ pub fn revalidate_holder_pure(
         holder.dirty = true
     }
     changed
+}
+
+/// Returns `true` when `stack` may be placed in non-player vanilla equipment slot `eq_slot` (`2..=7`).
+@budget(max_heap_allocs: 0)
+pub fn can_place_entity_equip(eq_slot: u8, stack: AccessoryStack) -> bool {
+    if stack_is_empty(stack) { return true }
+    if stack_is_poisoned(stack) || stack_is_meta_unresolved(stack) { return false }
+    let req: u8 = entity_equip_slot_to_item_equip(eq_slot)
+    if req == marrow.ITEM_EQUIP_NONE { return false }
+    if stack.equip_slot == req { return true }
+    if eq_slot == marrow.ENTITY_SADDLE && stack.item_hash == prim.id_hash_full("minecraft:saddle") {
+        return true
+    }
+    if eq_slot == marrow.ENTITY_ARMOR_HEAD && stack_is_banner(stack) {
+        return true
+    }
+    false
+}
+
+/// Applies one click on a non-player target entity's vanilla equipment slot (`2..=7`).
+pub fn apply_entity_equip_click(
+    mut session: MenuSession,
+    mut player_inv: [AccessoryStack],
+    eq_slot: u8,
+    is_creative: bool,
+    kind: ClickKind,
+) -> ClickOutcome {
+    let out: ClickOutcome = click_outcome_none(.None)
+    if eq_slot < marrow.ENTITY_ARMOR_FEET || eq_slot > marrow.ENTITY_SADDLE { return out }
+    if (session.target_equip_mask & (1u8 << eq_slot)) == 0u8 { return out }
+    let idx: u64 = (eq_slot - marrow.ENTITY_ARMOR_FEET).to_u64()
+    let cur: AccessoryStack = session.target_equip[idx]
+    let can_take: bool = stack_is_empty(cur) || is_creative || !stack_has_binding_curse(cur)
+    let can_put: bool = stack_is_empty(session.carried) || can_place_entity_equip(eq_slot, session.carried)
+    match kind {
+        .Left => {
+            let (nc, ncar, ok) = apply_slot_lr(cur, session.carried, false, can_put, can_take, 1u32)
+            if ok {
+                session.target_equip[idx] = nc
+                session.carried = ncar
+                out.changed = true
+                out.entity_equip_changed = true
+                if !stack_is_empty(nc) && nc != cur {
+                    out.play_equip_sound = true
+                    out.equipped_sound_hash = prim.id_hash_full("minecraft:item.armor.equip_generic")
+                }
+            }
+        },
+        .Right => {
+            let (nc, ncar, ok) = apply_slot_lr(cur, session.carried, true, can_put, can_take, 1u32)
+            if ok {
+                session.target_equip[idx] = nc
+                session.carried = ncar
+                out.changed = true
+                out.entity_equip_changed = true
+            }
+        },
+        .QuickMove => {
+            if !stack_is_empty(cur) && can_take && !stack_is_poisoned(cur) && !stack_is_meta_unresolved(cur) {
+                let rem: AccessoryStack = insert_into_player_inv(mut player_inv, cur, false)
+                if rem.count != cur.count {
+                    session.target_equip[idx] = rem
+                    out.changed = true
+                    out.inv_changed = true
+                    out.entity_equip_changed = true
+                }
+            }
+        },
+        .HotbarSwap { bar_slot } => {
+            if bar_slot <= 8u8 && can_take {
+                let bi: u64 = bar_slot.to_u64()
+                let hb: AccessoryStack = player_inv[bi]
+                if (stack_is_empty(hb) || (hb.count == 1u32 && can_place_entity_equip(eq_slot, hb)))
+                    && !stack_is_poisoned(cur) && !stack_is_poisoned(hb)
+                    && !stack_is_meta_unresolved(cur) && !stack_is_meta_unresolved(hb)
+                    && cur != hb
+                {
+                    session.target_equip[idx] = hb
+                    player_inv[bi] = cur
+                    out.changed = true
+                    out.inv_changed = true
+                    out.entity_equip_changed = true
+                }
+            }
+        },
+        .Drop { full_stack: _ } => {
+            if !stack_is_empty(cur) && can_take && !stack_is_poisoned(cur) && !stack_is_meta_unresolved(cur) {
+                out.drops.push(stack_with_count(cur, 1u32))
+                session.target_equip[idx] = stack_with_count(cur, cur.count - 1u32)
+                out.changed = true
+                out.entity_equip_changed = true
+            }
+        },
+        .Clone => {
+            if is_creative && stack_is_empty(session.carried) && !stack_is_empty(cur) && !stack_is_poisoned(cur) {
+                session.carried = stack_with_count(cur, item_cap(cur))
+                out.changed = true
+            }
+        },
+        .PickupAllMatching => {},
+    }
+    out
+}
+
+/// Consumes one 2x2 crafting recipe output (`result`) and places `remainders` back into the grid
+/// (or `player_inv` / `drops`). Returns `true` when the craft succeeded.
+pub fn apply_craft_output_once(
+    mut session: MenuSession,
+    mut player_inv: [AccessoryStack],
+    result: AccessoryStack,
+    remainders: [AccessoryStack; 4],
+    kind: ClickKind,
+    mut inv_changed: bool,
+    mut drops: Vec<AccessoryStack>,
+) -> bool {
+    if stack_is_empty(result) || stack_is_poisoned(result) || stack_is_meta_unresolved(result) {
+        return false
+    }
+    let cap: u32 = item_cap(result)
+    match kind {
+        .Left => {
+            if stack_is_empty(session.carried) {
+                session.carried = result
+            } else if stack_same_item_components(session.carried, result) && session.carried.count + result.count <= cap {
+                session.carried = stack_with_count(session.carried, session.carried.count + result.count)
+            } else {
+                return false
+            }
+        },
+        .Right => {
+            if stack_is_empty(session.carried) {
+                session.carried = result
+            } else if stack_same_item_components(session.carried, result) && session.carried.count + result.count <= cap {
+                session.carried = stack_with_count(session.carried, session.carried.count + result.count)
+            } else {
+                return false
+            }
+        },
+        .QuickMove => {
+            // Check full fit using a temporary copy so we never partially consume ingredients.
+            let trial: Vec<AccessoryStack> = Vec.with_capacity<AccessoryStack>(PLAYER_INV_SLOTS)
+            for i in 0u64..PLAYER_INV_SLOTS { trial.push(player_inv[i]) }
+            let rem: AccessoryStack = insert_into_player_inv(mut trial.view_of_mut(), result, true)
+            if !stack_is_empty(rem) { return false }
+            for i in 0u64..PLAYER_INV_SLOTS { player_inv[i] = trial[i] }
+            inv_changed = true
+        },
+        .HotbarSwap { bar_slot } => {
+            if bar_slot > 8u8 { return false }
+            let bi: u64 = bar_slot.to_u64()
+            if !stack_is_empty(player_inv[bi]) { return false }
+            player_inv[bi] = result
+            inv_changed = true
+        },
+        .Drop { full_stack: _ } => {
+            drops.push(result)
+        },
+        _ => return false,
+    }
+    // Consume 1 of each non-empty input slot and return recipe remainders.
+    for i in 0u64..CRAFT_GRID_SLOTS {
+        let cur: AccessoryStack = session.craft[i]
+        if !stack_is_empty(cur) {
+            session.craft[i] = stack_with_count(cur, cur.count - 1u32)
+        }
+        let r: AccessoryStack = remainders[i]
+        if !stack_is_empty(r) && !stack_is_poisoned(r) {
+            if stack_is_empty(session.craft[i]) {
+                session.craft[i] = r
+            } else if stack_same_item_components(session.craft[i], r)
+                && session.craft[i].count + r.count <= item_cap(r)
+            {
+                session.craft[i] = stack_with_count(session.craft[i], session.craft[i].count + r.count)
+            } else {
+                let left: AccessoryStack = insert_into_player_inv(mut player_inv, r, true)
+                if left.count != r.count { inv_changed = true }
+                if !stack_is_empty(left) { drops.push(left) }
+            }
+        }
+    }
+    true
+}
+
+/// Attempts to equip 1 item of `stack` from a dispenser into the first valid empty primary slot
+/// on `holder` (matching upstream `AccessoryEquipmentDispenseItemBehavior`).
+/// Returns `.Some(equip_sound_hash)` on success.
+pub fn attempt_equip_from_dispenser(
+    stack: AccessoryStack,
+    mut holder: EntityHolder,
+    reg: SlotRegistry,
+    content_opts: ContentOptions,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    ctx: EngineCtx,
+) -> Option<u64> {
+    if stack_is_empty(stack) || stack_is_poisoned(stack) || stack_is_meta_unresolved(stack) || holder.load_failed {
+        return .None
+    }
+    if validator_find_spec(vt, stack.item_hash) is .Some(sp) {
+        if !sp.can_equip_from_dispenser || !sp.allow_equip { return .None }
+    }
+    let one: AccessoryStack = stack_with_count(stack, 1u32)
+    for ci in 0u64..holder.containers.len() {
+        let sh: u64 = holder.containers[ci].slot_hash
+        if is_cosmetic_armor_slot_hash(sh) { continue }
+        let .Some(ri) = registry_find_slot(reg, sh) else { continue }
+        let hit: bool = ctx_tag_hit(ctx, reg.slots[ri].tag_hash, one.item_hash)
+        if validate_slot_insert_pure(reg.slots[ri], one, holder.entity_type_hash, content_opts, vt, comps, hit).state != .Valid {
+            continue
+        }
+        for si in 0u64..holder.containers[ci].items.len() {
+            if stack_is_empty(holder.containers[ci].items[si]) {
+                holder.containers[ci].items[si] = one
+                holder.rev += 1u64
+                holder.dirty = true
+                return .Some(equip_sound_for(vt, one))
+            }
+        }
+    }
+    .None
 }

@@ -35,7 +35,7 @@ pub const BLOB_KEY_COMPS_PRI: u64 = 0x4143_4353_0000_0003u64
 /// Backup blob key for the shared `ComponentStore`.
 pub const BLOB_KEY_COMPS_BAK: u64 = 0x4143_4353_0000_0004u64
 
-/// Optional saved raw `MCP1` component patch entry (populated once `GAP-ACC-08` / `GAP-CW-02` lands).
+/// Saved raw canonical `MCP1` component patch entry embedded in `.msav` and `S2C` sync.
 pub struct SavedMcp1Entry {
     /// Original `meta_id`.
     pub meta_id: u32
@@ -378,7 +378,7 @@ pub fn encode_holder_payload(
         }
     }
 
-    // Embedded MCP1 patch table (ready for GAP-ACC-08 / GAP-CW-02).
+    // Embedded canonical MCP1 patch table for lossless component persistence.
     let mn: u64 = if mcp1_entries.len() > 256u64 { 256u64 } else { mcp1_entries.len() }
     b.push_u16_le(mn.to_u16())
     for i in 0u64..mn {

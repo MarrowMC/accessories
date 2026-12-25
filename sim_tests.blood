@@ -112,7 +112,7 @@ test "simhost_config_roundtrip_and_full_lifecycle" {
         })
         marrow.sim_push_packet(sim, chan_c2s(), 1u32, pick.view_of())
         on_net_c2s()
-        let cls: Vec<u8> = encode_c2s(.ScreenClose { screen_rev: 2u32 })
+        let cls: Vec<u8> = encode_c2s(.ScreenClose { screen_rev: 2u32, keep_client_screen: false })
         marrow.sim_push_packet(sim, chan_c2s(), 1u32, cls.view_of())
         on_net_c2s()
         // Banner refunded to slot 0!
@@ -295,6 +295,9 @@ test "simhost_client_config_screen_two_step_escape_and_hud_render" {
             carried: stack_of(prim.id_hash_full("minecraft:red_banner"), 1u32, 16u16)
             craft: [stack_empty(); 4]
             craft_out: stack_empty()
+            target_equip_mask: 0u8
+            target_equip: [stack_empty(); 6]
+            target_name: ""
         })
         marrow.sim_push_packet(sim, chan_s2c(), 0u32, sh_pkt.view_of())
         marrow.sim_push_packet(sim, chan_s2c(), 0u32, ss_pkt.view_of())
@@ -328,6 +331,7 @@ test "simhost_client_config_screen_two_step_escape_and_hud_render" {
         let iev: marrow.EventContext = marrow.event_context_empty()
         iev.player_id = 1u32
         iev.hook_id = 35u16
+        iev.face = 255u8
         iev.hand = 0u8
         marrow.sim_set_event_context(sim, iev)
         marrow.sim_set_event_cancelled(sim, false)
@@ -335,6 +339,139 @@ test "simhost_client_config_screen_two_step_escape_and_hud_render" {
         assert marrow.sim_event_cancelled(sim)
         assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
 
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_service_ipc_stacked_reload_and_wearables" {
+    let sim = marrow.sim_new()
+    let _eid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_player_name(sim, 1u32, "Steve")
+    let vit: marrow.PlayerVitals = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.max_health = 20.0f32
+    vit.game_mode = marrow.GAME_MODE_SURVIVAL
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+    let h_banner: u64 = prim.id_hash_full("minecraft:red_banner")
+    let h_elytra: u64 = prim.id_hash_full("minecraft:elytra")
+    let h_totem: u64 = prim.id_hash_full("minecraft:totem_of_undying")
+    marrow.sim_add_tag(sim, prim.id_hash_full("minecraft:banners"), resource.key_from_bits(h_banner))
+    marrow.sim_add_tag(sim, prim.id_hash_full("accessories:valid_for_redirection"), resource.key_from_bits(prim.id_hash_full("minecraft:mending")))
+
+    // Push stacked `data/` slot JSON (2 layers on `ring`: base 2 + add 3 = 5) + entity binding + custom renderer.
+    let ring_l0: [u8] = "{\"amount\":2,\"order\":10,\"validators\":[\"accessories:tag\"]}"
+    let ring_l1: [u8] = "{\"replace\":false,\"amount\":3,\"operation\":\"add\"}"
+    let hat_l0: [u8] = "{\"amount\":1,\"order\":1,\"validators\":[\"accessories:banner_item\",\"accessories:tag\"]}"
+    let back_l0: [u8] = "{\"amount\":1,\"order\":2,\"validators\":[\"accessories:elytra_item\",\"accessories:tag\"]}"
+    let charm_l0: [u8] = "{\"amount\":1,\"order\":3,\"validators\":[\"accessories:totem_item\",\"accessories:tag\"]}"
+    let ent_l0: [u8] = "{\"entities\":[\"minecraft:player\"],\"slots\":[\"ring\",\"hat\",\"back\",\"charm\"]}"
+    let rnd_l0: [u8] = "{\"bone\":\"head\",\"translate\":[0.0,-0.7,0.0],\"scale\":0.6}"
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "accessories:accessories/slot/ring.json", ring_l0)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "accessories:accessories/slot/ring.json", ring_l1)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "accessories:accessories/slot/hat.json", hat_l0)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "accessories:accessories/slot/back.json", back_l0)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "accessories:accessories/slot/charm.json", charm_l0)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "accessories:accessories/entity/default.json", ent_l0)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "probe:accessories/render/renderer/crown.json", rnd_l0)
+    marrow.sim_set_data_revision(sim, 1u64)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+
+        // Verify stacked ring slot = 5 and custom renderer loaded.
+        let puuid: Uuid128 = uuid_zero()
+        let jev: marrow.EventContext = marrow.event_context_empty()
+        jev.player_id = 1u32
+        marrow.sim_set_event_context(sim, jev)
+        on_player_join()
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            let ri: u64 = registry_find_slot_by_name(sl[0u64].registry, "ring") ?? 0u64
+            assert sl[0u64].registry.slots[ri].amount == 5u32
+            assert sl[0u64].custom_renderers.renderers.len() == 1u64
+            puuid = sl[0u64].server_holders.holders[0u64].uuid
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else { assert false }
+
+        // Enchantment redirection tag check.
+        assert enchantment_allows_redirection(prim.id_hash_full("minecraft:mending"), true)
+        assert !enchantment_allows_redirection(prim.id_hash_full("minecraft:sharpness"), true)
+
+        // Cross-mod `on_service_call`: read-only caller denied on SetSlot; WorldWrite caller allowed.
+        let svc_h: u64 = marrow.service_hash(API_SERVICE_ID)
+        let ban: AccessoryStack = stack_of(h_banner, 1u32, 16u16)
+        ban.flags = STACK_FLAG_BANNER
+        let (op_set, req_set) = encode_api_request(.SetSlot {
+            uuid: puuid, slot_hash: prim.id_hash_full("hat"), index: 0u32, cosmetic: false, stack: ban,
+        })
+        let r_deny: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_WORLD_READ, svc_h, op_set, req_set.view_of())
+        assert decode_api_response(r_deny.view_of()) is .Some(.Error { status: 3u8 })
+
+        let r_ok: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_WORLD_READ | marrow.CALLER_CAP_WORLD_WRITE, svc_h, op_set, req_set.view_of())
+        assert decode_api_response(r_ok.view_of()) is .Some(.Slot { entry: _ })
+
+        // ExtractDeathDrops -> RestoreSlots round-trip through `on_service_call`.
+        let (op_ex, req_ex) = encode_api_request(.ExtractDeathDrops { uuid: puuid, keep_inventory: false })
+        let r_ex: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_WORLD_WRITE, svc_h, op_ex, req_ex.view_of())
+        let .Some(.Entries { entries: extracted }) = decode_api_response(r_ex.view_of()) else {
+            assert false
+            return
+        }
+        assert extracted.len() == 1u64 && extracted[0u64].stack.item_hash == h_banner
+
+        let (op_rs, req_rs) = encode_api_request(.RestoreSlots { uuid: puuid, entries: move extracted })
+        let r_rs: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_WORLD_WRITE, svc_h, op_rs, req_rs.view_of())
+        let .Some(.Entries { entries: ov }) = decode_api_response(r_rs.view_of()) else {
+            assert false
+            return
+        }
+        assert ov.is_empty()
+
+        // Equip elytra + totem via IPC and verify live `/reload` detects data_revision = 2.
+        let ely: AccessoryStack = stack_of(h_elytra, 1u32, 1u16)
+        ely.flags = STACK_FLAG_GLIDER
+        let (op_e, req_e) = encode_api_request(.SetSlot {
+            uuid: puuid, slot_hash: prim.id_hash_full("back"), index: 0u32, cosmetic: false, stack: ely,
+        })
+        let _ = on_service_call(2u32, marrow.CALLER_CAP_WORLD_WRITE, svc_h, op_e, req_e.view_of())
+        let _ = h_totem
+
+        let ring_l2: [u8] = "{\"replace\":false,\"amount\":1,\"operation\":\"add\"}"
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "accessories:accessories/slot/ring.json", ring_l2)
+        marrow.sim_set_data_revision(sim, 2u64)
+        on_server_tick()
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            let ri: u64 = registry_find_slot_by_name(sl[0u64].registry, "ring") ?? 0u64
+            assert sl[0u64].registry.slots[ri].amount == 6u32
+            // Elytra was evicted back to player inventory because allow_glider_equip is false on reload!
+            assert !holder_is_equipped(sl[0u64].server_holders.holders[0u64], h_elytra)
+            // Banner stays equipped!
+            assert holder_is_equipped(sl[0u64].server_holders.holders[0u64], h_banner)
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else { assert false }
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).key.bits == h_elytra
+
+        // EntityTrack start/stop is clean.
+        on_entity_track(marrow.EntityTrackEvent {
+            started: true, watcher_player_id: 1u32, entity: live_entity_id(1u32), dim: 0i32,
+            entity_type_hash: prim.id_hash_full("minecraft:player"), uuid_hi: puuid.hi, uuid_lo: puuid.lo,
+            pos: marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, is_living: true, is_player: true,
+        })
+        // Smoke-exercise remaining hooks (ensures full reachability and clean no-op/dropper guards).
+        on_living_death()
+        on_entity_interact()
+        on_xp_orb()
+        on_item_tooltip()
+        on_hud_phase()
+        on_screen_lifecycle()
+        on_dispense(marrow.DispenseEvent {
+            dim: 0i32, x: 0i32, y: 64i32, z: 0i32, facing: 2u8, slot: 0u8,
+            item_hash: h_banner, meta_id: 0u32, count: 1u32, is_dropper: true,
+        })
+        on_client_tick()
         on_shutdown()
     }
     marrow.sim_close(move sim)

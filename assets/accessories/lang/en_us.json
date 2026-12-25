@@ -317,5 +317,7 @@
   "accessories.config.tab.content": "Content",
   "accessories.config.tab.client": "Client",
   "accessories.config.tab.screen": "Screen",
-  "accessories.config.tab.hover": "Hover & Slots"
+  "accessories.config.tab.hover": "Hover & Slots",
+  "gamerule.accessories.keep_accessory_inventory": "Keep Accessory Inventory",
+  "gamerule.accessories.keep_accessory_inventory.description": "Keep equipped accessories after dying."
 }

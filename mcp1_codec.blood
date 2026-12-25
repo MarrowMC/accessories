@@ -1,0 +1,1207 @@
+namespace accessories
+
+// Lossless `MCP1` component persistence, pinning, `accessories:*` data-component
+// binary codecs, inline `[components]` -> SNBT conversion, and `LootItemFunction`
+// item-modifier evaluation for `/accessories item modify`.
+//
+// `Mc264StackSerializer` carries unwrapped non-`minecraft:*` `MCP1` keys inside
+// `DataComponents.CUSTOM_DATA["marrow:mcp1"]`, so all six `accessories:*`
+// components survive player inventories, chests, `ItemEntity` drops, and saves.
+
+/// `MCP1` key for `AccessoryNestContainerContents`.
+pub const COMP_KEY_NESTED: str = "accessories:nested_accessories"
+/// `MCP1` key for `AccessorySlotValidationComponent`.
+pub const COMP_KEY_SLOT_VALIDATION: str = "accessories:slot_validation"
+/// `MCP1` key for `AccessoryItemAttributeModifiers`.
+pub const COMP_KEY_ATTRIBUTES: str = "accessories:attributes"
+/// `MCP1` key for `AccessoryStackSettings`.
+pub const COMP_KEY_STACK_SETTINGS: str = "accessories:stack_settings"
+/// `MCP1` key for `AccessoryCustomRendererComponent`.
+pub const COMP_KEY_CUSTOM_RENDERER: str = "accessories:custom_renderer"
+/// `MCP1` key for `AccessoryMobEffectsComponent`.
+pub const COMP_KEY_MOB_EFFECTS: str = "accessories:mob_effects"
+
+/// Binary encoding version byte for `accessories:*` `MCP1` payloads.
+pub const ACC_COMP_WIRE_VER: u8 = 1u8
+
+/// Maximum `MCP1` payload cached per unique `meta_id` (32 KiB keeps `.msav` and `S2C` well under 60 KiB).
+pub const MAX_CACHED_MCP1_BYTES: u64 = 32_768u64
+
+/// Maximum unique `MCP1` entries retained in `Mcp1Cache`.
+pub const MAX_MCP1_CACHE_ENTRIES: u64 = 1024u64
+
+/// Modulus for deterministic Blood-owned `meta_id` allocation (`0x8000_0000..=0xFFFF_FFFE`).
+priv const BLOOD_META_MODULUS: u64 = 0x7FFF_FFFFu64
+
+/// One cached canonical `MCP1` patch keyed by `meta_id`.
+pub struct Mcp1CacheEntry {
+    /// Active `meta_id` (Blood-range when pinned, or JVM-range when mirrored).
+    pub meta_id: u32
+    /// `xxh64(bytes, 0)` for deduplication.
+    pub content_hash: u64
+    /// `true` once pinned via `WorldWrite.component_intern` in this world session.
+    pub pinned_server: bool
+    /// Canonical `MCP1` bytes.
+    pub bytes: Vec<u8>
+}
+
+/// Bounded per-session cache of canonical `MCP1` patches and `meta_id -> comp_id` links.
+pub struct Mcp1Cache {
+    /// Cached canonical `MCP1` entries.
+    pub entries: Vec<Mcp1CacheEntry>
+    /// Cached `(meta_id, comp_id)` mappings (`comp_id == 0` means verified absent).
+    pub comp_links: Vec<(u32, u32)>
+}
+
+/// Creates an empty `Mcp1Cache`.
+pub fn mcp1_cache_new() -> Mcp1Cache {
+    Mcp1Cache { entries: [], comp_links: [] }
+}
+
+/// Clears all cached `MCP1` entries and `comp_id` links (on world load/unload).
+pub fn mcp1_cache_clear(mut cache: Mcp1Cache) {
+    cache.entries.clear()
+    cache.comp_links.clear()
+}
+
+/// Computes a deterministic Blood-range `meta_id` (`0x8000_0000..=0xFFFF_FFFE`) from canonical `MCP1` bytes.
+@budget(max_heap_allocs: 0)
+pub fn mcp1_blood_meta_id(raw: [u8]) -> u32 {
+    let h: u64 = std.hash.xxh64(raw, 0u64)
+    let off: u32 = (h % BLOOD_META_MODULUS).to_u32()
+    META_ID_BLOOD_MIN + off
+}
+
+/// Finds a cached entry index by `meta_id`.
+@budget(max_heap_allocs: 0)
+pub fn mcp1_cache_find(cache: Mcp1Cache, meta_id: u32) -> Option<u64> {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return .None }
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        if cache.entries[i].meta_id == meta_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Clones a byte slice into a new `Vec<u8>`.
+pub fn clone_bytes(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() { out.push(raw[i]) }
+    out
+}
+
+/// Stores canonical `MCP1` bytes for `meta_id` in `cache`.
+pub fn mcp1_cache_put(mut cache: Mcp1Cache, meta_id: u32, raw: [u8], pinned_server: bool) {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID || raw.is_empty() || raw.len() > MAX_CACHED_MCP1_BYTES {
+        return
+    }
+    let ch: u64 = std.hash.xxh64(raw, 0u64)
+    if mcp1_cache_find(cache, meta_id) is .Some(idx) {
+        if pinned_server { cache.entries[idx].pinned_server = true }
+        if cache.entries[idx].content_hash != ch {
+            cache.entries[idx].content_hash = ch
+            cache.entries[idx].bytes = clone_bytes(raw)
+        }
+        return
+    }
+    if cache.entries.len() >= MAX_MCP1_CACHE_ENTRIES {
+        // Evict oldest unpinned entry first, otherwise slot 0.
+        let ev: u64 = 0u64
+        for i in 0u64..cache.entries.len() {
+            if !cache.entries[i].pinned_server {
+                ev = i
+                break
+            }
+        }
+        let last: u64 = cache.entries.len() - 1u64
+        if ev != last {
+            cache.entries[ev] = Mcp1CacheEntry {
+                meta_id: cache.entries[last].meta_id
+                content_hash: cache.entries[last].content_hash
+                pinned_server: cache.entries[last].pinned_server
+                bytes: clone_bytes(cache.entries[last].bytes.view_of())
+            }
+        }
+        let _ = try cache.entries.pop()
+    }
+    cache.entries.push(Mcp1CacheEntry {
+        meta_id: meta_id
+        content_hash: ch
+        pinned_server: pinned_server
+        bytes: clone_bytes(raw)
+    })
+}
+
+/// Exports canonical `MCP1` bytes for `meta_id` from `WorldRead.component_export` (using `cache` first).
+pub fn mcp1_export_bytes(mut cache: Mcp1Cache, meta_id: u32) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return .None }
+    if mcp1_cache_find(cache, meta_id) is .Some(idx) {
+        return .Some(clone_bytes(cache.entries[idx].bytes.view_of()))
+    }
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.WorldRead.component_export(meta_id, mut empty)
+    if total <= 0i64 || total.to_u64() > MAX_CACHED_MCP1_BYTES {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.WorldRead.component_export(meta_id, mut buf.view_of_mut())
+    if got != total {
+        return .None
+    }
+    if component.is_empty_canonical_patch(buf.view_of()) {
+        return .None
+    }
+    mcp1_cache_put(mut cache, meta_id, buf.view_of(), false)
+    .Some(move buf)
+}
+
+/// Reads a single component payload from `WorldRead.component_read` (or cached canonical `MCP1`).
+pub fn mcp1_read_entry(cache: Mcp1Cache, meta_id: u32, key_id: str) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return .None }
+    let kh: u64 = component.component_key_hash(key_id)
+    if mcp1_cache_find(cache, meta_id) is .Some(idx) {
+        let raw: [u8] = cache.entries[idx].bytes.view_of()
+        if component.find_canonical_entry_span(raw, kh) is .Some((off, len)) {
+            if off + len <= raw.len() {
+                return .Some(clone_bytes(raw[off..(off + len)]))
+            }
+        }
+        return .None
+    }
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.WorldRead.component_read(meta_id, kh, mut empty)
+    if total < 0i64 || total.to_u64() > MAX_CACHED_MCP1_BYTES {
+        return .None
+    }
+    if total == 0i64 {
+        return .Some([])
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.WorldRead.component_read(meta_id, kh, mut buf.view_of_mut())
+    if got != total { return .None }
+    // `component_read` returns a 1-entry canonical MCP1 patch or raw payload; unwrap if MCP1-framed.
+    if buf.len() >= component.PATCH_HEADER_BYTES && component.is_valid_canonical_patch(buf.view_of()) {
+        if component.find_canonical_entry_span(buf.view_of(), kh) is .Some((off, len)) {
+            if off + len <= buf.len() {
+                return .Some(clone_bytes(buf.view_of()[off..(off + len)]))
+            }
+        }
+    }
+    .Some(move buf)
+}
+
+/// Pins canonical `MCP1` bytes for `meta_id` in the server's mod-owned Blood range so JVM LRU
+/// eviction never drops metadata for equipped accessories. Returns the pinned `meta_id` (or the
+/// original `meta_id` if already pinned or if export/intern is unavailable).
+pub fn mcp1_pin_server(mut cache: Mcp1Cache, meta_id: u32) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return meta_id }
+    if mcp1_cache_find(cache, meta_id) is .Some(idx) {
+        if cache.entries[idx].pinned_server && meta_id >= META_ID_BLOOD_MIN {
+            return meta_id
+        }
+    }
+    let .Some(raw) = mcp1_export_bytes(mut cache, meta_id) else {
+        return meta_id
+    }
+    let bid: u32 = mcp1_blood_meta_id(raw.view_of())
+    if mcp1_cache_find(cache, bid) is .Some(bidx) {
+        if cache.entries[bidx].pinned_server && cache.entries[bidx].content_hash == std.hash.xxh64(raw.view_of(), 0u64) {
+            return bid
+        }
+    }
+    if marrow.WorldWrite.component_intern(bid, raw.view_of()) {
+        mcp1_cache_put(mut cache, bid, raw.view_of(), true)
+        return bid
+    }
+    meta_id
+}
+
+/// Interns saved `MCP1` bytes on the server (both synchronously via `component_merge` and pinned
+/// in the Blood range via `component_intern`). Returns the usable `meta_id`, or `META_ID_INVALID`.
+pub fn mcp1_restore_server(mut cache: Mcp1Cache, raw: [u8]) -> u32 needs { marrow.WorldWrite } {
+    if raw.is_empty() || raw.len() > MAX_CACHED_MCP1_BYTES { return META_ID_INVALID }
+    if component.is_empty_canonical_patch(raw) { return 0u32 }
+    if !component.is_valid_canonical_patch(raw) { return META_ID_INVALID }
+    let bid: u32 = mcp1_blood_meta_id(raw)
+    let pinned: bool = marrow.WorldWrite.component_intern(bid, raw)
+    if pinned {
+        mcp1_cache_put(mut cache, bid, raw, true)
+        // Also warm the synchronous host table for same-tick reads if supported.
+        let sync_id: u32 = marrow.WorldWrite.component_merge(0u32, raw)
+        if sync_id != 0u32 && sync_id != META_ID_INVALID {
+            mcp1_cache_put(mut cache, sync_id, raw, false)
+        }
+        return bid
+    }
+    let sync_id: u32 = marrow.WorldWrite.component_merge(0u32, raw)
+    if sync_id != META_ID_INVALID {
+        if sync_id != 0u32 { mcp1_cache_put(mut cache, sync_id, raw, false) }
+        return sync_id
+    }
+    META_ID_INVALID
+}
+
+/// Returns a synchronously-live `meta_id` for `WorldWrite.component_merge` / `entity_equip_set` /
+/// `storage_transfer_ex` / `match_crafting` (re-interning from `cache` if `meta_id` is a queued
+/// Blood-range ID).
+pub fn mcp1_sync_meta(mut cache: Mcp1Cache, meta_id: u32) -> u32 needs { marrow.WorldWrite } {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return meta_id }
+    if mcp1_cache_find(cache, meta_id) is .Some(idx) {
+        let raw: Vec<u8> = clone_bytes(cache.entries[idx].bytes.view_of())
+        let sid: u32 = marrow.WorldWrite.component_merge(0u32, raw.view_of())
+        if sid != META_ID_INVALID {
+            if sid != 0u32 { mcp1_cache_put(mut cache, sid, raw.view_of(), false) }
+            return sid
+        }
+    }
+    meta_id
+}
+
+/// Ensures every non-empty stack inside `holder` has its `MCP1` bytes cached and pinned on the server.
+pub fn mcp1_pin_holder(mut cache: Mcp1Cache, mut h: EntityHolder) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for ci in 0u64..h.containers.len() {
+        for si in 0u64..h.containers[ci].items.len() {
+            let st: AccessoryStack = h.containers[ci].items[si]
+            if !stack_is_empty(st) && st.meta_id != 0u32 && st.meta_id != META_ID_INVALID && !stack_is_meta_unresolved(st) {
+                let np: u32 = mcp1_pin_server(mut cache, st.meta_id)
+                if np != st.meta_id {
+                    h.containers[ci].items[si].meta_id = np
+                }
+            }
+        }
+        for si in 0u64..h.containers[ci].cosmetics.len() {
+            let cs: AccessoryStack = h.containers[ci].cosmetics[si]
+            if !stack_is_empty(cs) && cs.meta_id != 0u32 && cs.meta_id != META_ID_INVALID && !stack_is_meta_unresolved(cs) {
+                let np: u32 = mcp1_pin_server(mut cache, cs.meta_id)
+                if np != cs.meta_id {
+                    h.containers[ci].cosmetics[si].meta_id = np
+                }
+            }
+        }
+    }
+}
+
+/// Collects deduplicated `SavedMcp1Entry` records for every non-zero `meta_id` in `holder`.
+pub fn mcp1_collect_for_holder(
+    mut cache: Mcp1Cache,
+    h: EntityHolder,
+) -> Vec<SavedMcp1Entry> needs { marrow.WorldRead } {
+    let out: Vec<SavedMcp1Entry> = []
+    let total_bytes: u64 = 0u64
+    for ci in 0u64..h.containers.len() {
+        for si in 0u64..h.containers[ci].items.len() {
+            collect_one_mcp1(mut cache, h.containers[ci].items[si], mut out, mut total_bytes)
+        }
+        for si in 0u64..h.containers[ci].cosmetics.len() {
+            collect_one_mcp1(mut cache, h.containers[ci].cosmetics[si], mut out, mut total_bytes)
+        }
+    }
+    out
+}
+
+priv fn collect_one_mcp1(
+    mut cache: Mcp1Cache,
+    st: AccessoryStack,
+    mut out: Vec<SavedMcp1Entry>,
+    mut total_bytes: u64,
+) needs { marrow.WorldRead } {
+    if stack_is_empty(st) || st.meta_id == 0u32 || st.meta_id == META_ID_INVALID || stack_is_meta_unresolved(st) {
+        return
+    }
+    for i in 0u64..out.len() {
+        if out[i].meta_id == st.meta_id { return }
+    }
+    if mcp1_export_bytes(mut cache, st.meta_id) is .Some(raw) {
+        if total_bytes + raw.len() + 8u64 <= 48_000u64 {
+            total_bytes += raw.len() + 8u64
+            out.push(SavedMcp1Entry { meta_id: st.meta_id, bytes: move raw })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `accessories:*` binary component codecs
+// ---------------------------------------------------------------------------
+
+/// Encodes `accessories:slot_validation` payload bytes.
+pub fn encode_comp_slot_validation(valid: [str], invalid: [str]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b.push_byte(ACC_COMP_WIRE_VER)
+    let vn: u64 = if valid.len() > MAX_COMP_SLOT_OVERRIDES { MAX_COMP_SLOT_OVERRIDES } else { valid.len() }
+    b.push_u16_le(vn.to_u16())
+    for i in 0u64..vn { bw_put_str(mut b, valid[i]) }
+    let ivn: u64 = if invalid.len() > MAX_COMP_SLOT_OVERRIDES { MAX_COMP_SLOT_OVERRIDES } else { invalid.len() }
+    b.push_u16_le(ivn.to_u16())
+    for i in 0u64..ivn { bw_put_str(mut b, invalid[i]) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `accessories:slot_validation` payload bytes into `ac`.
+pub fn decode_comp_slot_validation(raw: [u8], mut ac: AccessoryComponents) -> bool {
+    let pos: u64 = 0u64
+    let .Some(ver) = br_u8(raw, mut pos) else { return false }
+    if ver != ACC_COMP_WIRE_VER { return false }
+    let .Some(vn) = br_u16(raw, mut pos) else { return false }
+    if vn.to_u64() > MAX_COMP_SLOT_OVERRIDES { return false }
+    let vs: Vec<str> = Vec.with_capacity<str>(vn.to_u64())
+    for _i in 0u64..vn.to_u64() {
+        let .Some(s) = br_str(raw, mut pos, 128u64) else { return false }
+        if is_valid_id_str(s, 128u64) { vs.push(move s) }
+    }
+    let .Some(ivn) = br_u16(raw, mut pos) else { return false }
+    if ivn.to_u64() > MAX_COMP_SLOT_OVERRIDES { return false }
+    let ivs: Vec<str> = Vec.with_capacity<str>(ivn.to_u64())
+    for _i in 0u64..ivn.to_u64() {
+        let .Some(s) = br_str(raw, mut pos, 128u64) else { return false }
+        if is_valid_id_str(s, 128u64) { ivs.push(move s) }
+    }
+    if pos != raw.len() { return false }
+    ac.valid_slots = move vs
+    ac.invalid_slots = move ivs
+    true
+}
+
+/// Encodes `accessories:attributes` payload bytes.
+pub fn encode_comp_attributes(attrs: [CompAttributeEntry], show_in_tooltip: bool) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte(ACC_COMP_WIRE_VER)
+    b.push_byte(if show_in_tooltip { 1u8 } else { 0u8 })
+    let n: u64 = if attrs.len() > MAX_COMP_ATTRIBUTES { MAX_COMP_ATTRIBUTES } else { attrs.len() }
+    b.push_u16_le(n.to_u16())
+    for i in 0u64..n {
+        bw_put_str(mut b, attrs[i].attribute_id)
+        bw_put_str(mut b, attrs[i].modifier_id)
+        b.push_u64_le(std.f64.to_bits(attrs[i].amount))
+        b.push_byte(attr_op_to_u8(attrs[i].op))
+        bw_put_str(mut b, attrs[i].slot_name)
+        let fl: u8 = (if attrs[i].is_stackable { 1u8 } else { 0u8 })
+            | (if attrs[i].used_in_slot_validation { 2u8 } else { 0u8 })
+        b.push_byte(fl)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `accessories:attributes` payload bytes into `ac`.
+pub fn decode_comp_attributes(raw: [u8], mut ac: AccessoryComponents) -> bool {
+    let pos: u64 = 0u64
+    let .Some(ver) = br_u8(raw, mut pos) else { return false }
+    if ver != ACC_COMP_WIRE_VER { return false }
+    let .Some(show_b) = br_u8(raw, mut pos) else { return false }
+    let .Some(n) = br_u16(raw, mut pos) else { return false }
+    if n.to_u64() > MAX_COMP_ATTRIBUTES { return false }
+    let out: Vec<CompAttributeEntry> = Vec.with_capacity<CompAttributeEntry>(n.to_u64())
+    for _i in 0u64..n.to_u64() {
+        let .Some(aid) = br_str(raw, mut pos, 128u64) else { return false }
+        let .Some(mid) = br_str(raw, mut pos, 128u64) else { return false }
+        let .Some(abits) = br_u64(raw, mut pos) else { return false }
+        let amt: f64 = std.f64.from_bits(abits)
+        if !std.f64.is_finite(amt) { return false }
+        let .Some(opb) = br_u8(raw, mut pos) else { return false }
+        let .Some(op) = attr_op_from_u8(opb) else { return false }
+        let .Some(sn) = br_str(raw, mut pos, 128u64) else { return false }
+        let .Some(fl) = br_u8(raw, mut pos) else { return false }
+        let ah: u64 = prim.id_hash_full(aid)
+        let mh: u64 = prim.id_hash_full(mid)
+        let sh: u64 = prim.id_hash_full(sn)
+        out.push(CompAttributeEntry {
+            attribute_id: move aid
+            attribute_hash: ah
+            modifier_id: move mid
+            modifier_hash: mh
+            amount: amt
+            op: op
+            slot_name: move sn
+            slot_hash: sh
+            is_stackable: (fl & 1u8) != 0u8
+            used_in_slot_validation: (fl & 2u8) != 0u8
+        })
+    }
+    if pos != raw.len() { return false }
+    ac.show_attributes_in_tooltip = show_b != 0u8
+    ac.attributes = move out
+    true
+}
+
+/// Encodes `accessories:stack_settings` payload bytes.
+pub fn encode_comp_stack_settings(ss: StackSettings) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    b.push_byte(ACC_COMP_WIRE_VER)
+    b.push_byte(if ss.use_stack_size { 1u8 } else { 0u8 })
+    b.push_u16_le(ss.size_override)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `accessories:stack_settings` payload bytes into `ac`.
+pub fn decode_comp_stack_settings(raw: [u8], mut ac: AccessoryComponents) -> bool {
+    if raw.len() != 4u64 || raw[0u64] != ACC_COMP_WIRE_VER { return false }
+    let pos: u64 = 1u64
+    let .Some(ub) = br_u8(raw, mut pos) else { return false }
+    let .Some(sz) = br_u16(raw, mut pos) else { return false }
+    if sz > 99u16 { return false }
+    ac.stack_settings = StackSettings { use_stack_size: ub != 0u8, size_override: sz }
+    true
+}
+
+/// Encodes `accessories:custom_renderer` payload bytes.
+pub fn encode_comp_custom_renderer(renderer_id: str, disable_default: bool) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(renderer_id.len() + 4u64)
+    b.push_byte(ACC_COMP_WIRE_VER)
+    b.push_byte(if disable_default { 1u8 } else { 0u8 })
+    bw_put_str(mut b, renderer_id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `accessories:custom_renderer` payload bytes into `ac`.
+pub fn decode_comp_custom_renderer(raw: [u8], mut ac: AccessoryComponents) -> bool {
+    let pos: u64 = 0u64
+    let .Some(ver) = br_u8(raw, mut pos) else { return false }
+    if ver != ACC_COMP_WIRE_VER { return false }
+    let .Some(dd) = br_u8(raw, mut pos) else { return false }
+    let .Some(rid) = br_str(raw, mut pos, 192u64) else { return false }
+    if pos != raw.len() { return false }
+    ac.disable_default_render = dd != 0u8
+    ac.custom_renderer_id = move rid
+    true
+}
+
+/// Encodes `accessories:mob_effects` payload bytes.
+pub fn encode_comp_mob_effects(effs: [CompMobEffectEntry]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + effs.len() * 18u64)
+    b.push_byte(ACC_COMP_WIRE_VER)
+    let n: u64 = if effs.len() > MAX_COMP_EFFECTS { MAX_COMP_EFFECTS } else { effs.len() }
+    b.push_u16_le(n.to_u16())
+    for i in 0u64..n {
+        b.push_u64_le(effs[i].effect_hash)
+        bw_put_i32(mut b, effs[i].duration_ticks)
+        b.push_u32_le(effs[i].apply_delay_ticks)
+        b.push_byte(effs[i].amplifier)
+        let fl: u8 = (if effs[i].show_particles { 1u8 } else { 0u8 })
+            | (if effs[i].show_icon { 2u8 } else { 0u8 })
+        b.push_byte(fl)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `accessories:mob_effects` payload bytes into `ac`.
+pub fn decode_comp_mob_effects(raw: [u8], mut ac: AccessoryComponents) -> bool {
+    let pos: u64 = 0u64
+    let .Some(ver) = br_u8(raw, mut pos) else { return false }
+    if ver != ACC_COMP_WIRE_VER { return false }
+    let .Some(n) = br_u16(raw, mut pos) else { return false }
+    if n.to_u64() > MAX_COMP_EFFECTS { return false }
+    let out: Vec<CompMobEffectEntry> = Vec.with_capacity<CompMobEffectEntry>(n.to_u64())
+    for _i in 0u64..n.to_u64() {
+        let .Some(eh) = br_u64(raw, mut pos) else { return false }
+        let .Some(dur) = br_i32(raw, mut pos) else { return false }
+        let .Some(delay) = br_u32(raw, mut pos) else { return false }
+        let .Some(amp) = br_u8(raw, mut pos) else { return false }
+        let .Some(fl) = br_u8(raw, mut pos) else { return false }
+        out.push(CompMobEffectEntry {
+            effect_hash: eh
+            duration_ticks: dur
+            apply_delay_ticks: if delay == 0u32 { 20u32 } else { delay }
+            amplifier: amp
+            show_particles: (fl & 1u8) != 0u8
+            show_icon: (fl & 2u8) != 0u8
+        })
+    }
+    if pos != raw.len() { return false }
+    ac.mob_effects = move out
+    true
+}
+
+/// Encodes `accessories:nested_accessories` payload bytes.
+pub fn encode_comp_nested(nested: [AccessoryStack]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + nested.len() * 32u64)
+    b.push_byte(ACC_COMP_WIRE_VER)
+    let n: u64 = if nested.len() > MAX_NESTED_ACCESSORIES { MAX_NESTED_ACCESSORIES } else { nested.len() }
+    b.push_u16_le(n.to_u16())
+    for i in 0u64..n {
+        let st: AccessoryStack = nested[i]
+        st.comp_id = 0u32
+        bw_put_stack(mut b, st)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `accessories:nested_accessories` payload bytes into `ac`.
+pub fn decode_comp_nested(raw: [u8], mut ac: AccessoryComponents) -> bool {
+    let pos: u64 = 0u64
+    let .Some(ver) = br_u8(raw, mut pos) else { return false }
+    if ver != ACC_COMP_WIRE_VER { return false }
+    let .Some(n) = br_u16(raw, mut pos) else { return false }
+    if n.to_u64() > MAX_NESTED_ACCESSORIES { return false }
+    let out: Vec<AccessoryStack> = Vec.with_capacity<AccessoryStack>(n.to_u64())
+    for _i in 0u64..n.to_u64() {
+        let .Some(st) = br_stack(raw, mut pos) else { return false }
+        if !stack_is_empty(st) { out.push(st) }
+    }
+    if pos != raw.len() { return false }
+    ac.nested = move out
+    true
+}
+
+/// Builds a canonical `MCP1` overlay patch containing all six `accessories:*` keys for `ac`.
+pub fn encode_accessory_components_patch(ac: AccessoryComponents) -> Vec<u8> {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    if !ac.valid_slots.is_empty() || !ac.invalid_slots.is_empty() {
+        let v: Vec<u8> = encode_comp_slot_validation(ac.valid_slots.view_of(), ac.invalid_slots.view_of())
+        p.set_key(COMP_KEY_SLOT_VALIDATION, v.view_of())
+    } else {
+        p.remove_key(COMP_KEY_SLOT_VALIDATION)
+    }
+    if !ac.attributes.is_empty() || !ac.show_attributes_in_tooltip {
+        let v: Vec<u8> = encode_comp_attributes(ac.attributes.view_of(), ac.show_attributes_in_tooltip)
+        p.set_key(COMP_KEY_ATTRIBUTES, v.view_of())
+    } else {
+        p.remove_key(COMP_KEY_ATTRIBUTES)
+    }
+    if ac.stack_settings.use_stack_size || ac.stack_settings.size_override > 0u16 {
+        let v: Vec<u8> = encode_comp_stack_settings(ac.stack_settings)
+        p.set_key(COMP_KEY_STACK_SETTINGS, v.view_of())
+    } else {
+        p.remove_key(COMP_KEY_STACK_SETTINGS)
+    }
+    if !ac.custom_renderer_id.is_empty() || ac.disable_default_render {
+        let v: Vec<u8> = encode_comp_custom_renderer(ac.custom_renderer_id, ac.disable_default_render)
+        p.set_key(COMP_KEY_CUSTOM_RENDERER, v.view_of())
+    } else {
+        p.remove_key(COMP_KEY_CUSTOM_RENDERER)
+    }
+    if !ac.mob_effects.is_empty() {
+        let v: Vec<u8> = encode_comp_mob_effects(ac.mob_effects.view_of())
+        p.set_key(COMP_KEY_MOB_EFFECTS, v.view_of())
+    } else {
+        p.remove_key(COMP_KEY_MOB_EFFECTS)
+    }
+    if !ac.nested.is_empty() {
+        let v: Vec<u8> = encode_comp_nested(ac.nested.view_of())
+        p.set_key(COMP_KEY_NESTED, v.view_of())
+    } else {
+        p.remove_key(COMP_KEY_NESTED)
+    }
+    component.encode_patch(p)
+}
+
+/// Decodes `accessories:*` keys directly from a canonical `MCP1` patch buffer, returning `.None` if absent.
+pub fn decode_accessory_components_from_patch(raw: [u8]) -> Option<AccessoryComponents> {
+    if raw.len() < component.PATCH_HEADER_BYTES { return .None }
+    let ac: AccessoryComponents = accessory_components_empty(0u32)
+    let any: bool = false
+    if component.find_canonical_entry_span(raw, component.component_key_hash(COMP_KEY_SLOT_VALIDATION)) is .Some((o, l)) {
+        if o + l <= raw.len() && decode_comp_slot_validation(raw[o..(o + l)], mut ac) { any = true }
+    }
+    if component.find_canonical_entry_span(raw, component.component_key_hash(COMP_KEY_ATTRIBUTES)) is .Some((o, l)) {
+        if o + l <= raw.len() && decode_comp_attributes(raw[o..(o + l)], mut ac) { any = true }
+    }
+    if component.find_canonical_entry_span(raw, component.component_key_hash(COMP_KEY_STACK_SETTINGS)) is .Some((o, l)) {
+        if o + l <= raw.len() && decode_comp_stack_settings(raw[o..(o + l)], mut ac) { any = true }
+    }
+    if component.find_canonical_entry_span(raw, component.component_key_hash(COMP_KEY_CUSTOM_RENDERER)) is .Some((o, l)) {
+        if o + l <= raw.len() && decode_comp_custom_renderer(raw[o..(o + l)], mut ac) { any = true }
+    }
+    if component.find_canonical_entry_span(raw, component.component_key_hash(COMP_KEY_MOB_EFFECTS)) is .Some((o, l)) {
+        if o + l <= raw.len() && decode_comp_mob_effects(raw[o..(o + l)], mut ac) { any = true }
+    }
+    if component.find_canonical_entry_span(raw, component.component_key_hash(COMP_KEY_NESTED)) is .Some((o, l)) {
+        if o + l <= raw.len() && decode_comp_nested(raw[o..(o + l)], mut ac) { any = true }
+    }
+    if any { .Some(move ac) } else { .None }
+}
+
+/// Resolves (and caches) `comp_id` for `meta_id` by decoding `accessories:*` keys from `MCP1`.
+pub fn mcp1_resolve_comp_id(
+    mut cache: Mcp1Cache,
+    mut comps: ComponentStore,
+    meta_id: u32,
+) -> u32 needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return 0u32 }
+    for i in 0u64..cache.comp_links.len() {
+        let (mid, cid) = cache.comp_links[i]
+        if mid == meta_id {
+            if cid == 0u32 || component_store_find(comps, cid) is .Some(_) {
+                return cid
+            }
+        }
+    }
+    let cid: u32 = match mcp1_export_bytes(mut cache, meta_id) {
+        .Some(raw) => match decode_accessory_components_from_patch(raw.view_of()) {
+            .Some(ac) => component_store_insert(mut comps, move ac),
+            .None => 0u32,
+        },
+        .None => 0u32,
+    }
+    if cache.comp_links.len() >= 2048u64 {
+        cache.comp_links.clear()
+    }
+    cache.comp_links.push((meta_id, cid))
+    cid
+}
+
+/// Merges `ac` onto `base_meta_id` on the server, returning `(new_meta_id, new_comp_id)` or `.None`.
+pub fn mcp1_write_accessory_components(
+    mut cache: Mcp1Cache,
+    mut comps: ComponentStore,
+    base_meta_id: u32,
+    ac: AccessoryComponents,
+) -> Option<(u32, u32)> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let base: u32 = mcp1_sync_meta(mut cache, base_meta_id)
+    let overlay: Vec<u8> = encode_accessory_components_patch(ac)
+    let merged: u32 = marrow.WorldWrite.component_merge(base, overlay.view_of())
+    if merged == META_ID_INVALID { return .None }
+    let _ = mcp1_export_bytes(mut cache, merged)
+    let cid: u32 = if merged == 0u32 { 0u32 } else { component_store_insert(mut comps, accessory_components_clone(ac)) }
+    if merged != 0u32 {
+        cache.comp_links.push((merged, cid))
+    }
+    .Some((merged, cid))
+}
+
+/// Sets `minecraft:damage` on `base_meta_id` via `WorldWrite.component_merge`, returning the new `meta_id`.
+pub fn mcp1_set_damage(
+    mut cache: Mcp1Cache,
+    base_meta_id: u32,
+    new_damage: u32,
+) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let base: u32 = mcp1_sync_meta(mut cache, base_meta_id)
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let dmg_i: i32 = if new_damage > 0x7FFF_FFFFu32 { 0x7FFF_FFFFi32 } else { new_damage.to_i32() }
+    let payload: Vec<u8> = component.encode_i32_payload(dmg_i)
+    p.set_key(component.KEY_DAMAGE, payload.view_of())
+    let overlay: Vec<u8> = component.encode_patch(p)
+    let merged: u32 = marrow.WorldWrite.component_merge(base, overlay.view_of())
+    if merged == META_ID_INVALID { return .None }
+    let pinned: u32 = mcp1_pin_server(mut cache, merged)
+    .Some(pinned)
+}
+
+/// Adds, updates, or removes (`level == 0`) an enchantment in `minecraft:enchantments` on `base_meta_id`.
+pub fn mcp1_set_enchantment(
+    mut cache: Mcp1Cache,
+    base_meta_id: u32,
+    ench_id: str,
+    level: i32,
+    additive: bool,
+) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let base: u32 = mcp1_sync_meta(mut cache, base_meta_id)
+    let list: Vec<component.EnchantmentEntry> = match mcp1_read_entry(cache, base, component.KEY_ENCHANTMENTS) {
+        .Some(raw) => match component.decode_enchantments_payload(raw.view_of()) {
+            .Some(xs) => move xs,
+            .None => [],
+        },
+        .None => [],
+    }
+    let next: Vec<component.EnchantmentEntry> = []
+    let found: bool = false
+    for i in 0u64..list.len() {
+        let same: bool = match list[i].id {
+            .Named(nm) => nm == ench_id,
+            .Numeric(_) => false,
+        }
+        if same {
+            found = true
+            let nl: i32 = if additive { list[i].level + level } else { level }
+            if nl > 0i32 {
+                let cl: i32 = if nl > 255i32 { 255i32 } else { nl }
+                next.push(component.EnchantmentEntry { id: .Named(ench_id.clone()), level: cl })
+            }
+        } else {
+            match list[i].id {
+                .Named(nm) => next.push(component.EnchantmentEntry { id: .Named(nm.clone()), level: list[i].level }),
+                .Numeric(_) => {},
+            }
+        }
+    }
+    if !found && level > 0i32 {
+        let cl: i32 = if level > 255i32 { 255i32 } else { level }
+        next.push(component.EnchantmentEntry { id: .Named(ench_id.clone()), level: cl })
+    }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    if next.is_empty() {
+        p.remove_key(component.KEY_ENCHANTMENTS)
+    } else {
+        let payload: Vec<u8> = component.encode_enchantments_payload(next.view_of())
+        p.set_key(component.KEY_ENCHANTMENTS, payload.view_of())
+    }
+    let overlay: Vec<u8> = component.encode_patch(p)
+    let merged: u32 = marrow.WorldWrite.component_merge(base, overlay.view_of())
+    if merged == META_ID_INVALID { return .None }
+    let _ = mcp1_export_bytes(mut cache, merged)
+    .Some(merged)
+}
+
+/// Reads the level of `ench_hash` on `(item_hash, meta_id)` (checking live `item_enchantments_for` first,
+/// then cached `MCP1` `minecraft:enchantments`).
+pub fn mcp1_enchant_level(
+    cache: Mcp1Cache,
+    item_hash: u64,
+    meta_id: u32,
+    ench_hash: u64,
+) -> u32 needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return 0u32 }
+    let enchs: [marrow.ItemEnchantment; 32] = [marrow.item_enchantment_empty(); 32]
+    let n: u32 = marrow.WorldRead.item_enchantments_for(item_hash, meta_id, mut enchs)
+    let lim: u64 = if n.to_u64() < 32u64 { n.to_u64() } else { 32u64 }
+    for i in 0u64..lim {
+        if enchs[i].hash == ench_hash { return enchs[i].level }
+    }
+    if n == 0u32 {
+        if mcp1_read_entry(cache, meta_id, component.KEY_ENCHANTMENTS) is .Some(raw) {
+            if component.decode_enchantments_payload(raw.view_of()) is .Some(xs) {
+                for i in 0u64..xs.len() {
+                    if xs[i].id is .Named(nm) {
+                        if prim.id_hash_full(nm) == ench_hash && xs[i].level > 0i32 {
+                            return xs[i].level.to_u32()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0u32
+}
+
+/// Collects all `(ench_hash, level)` pairs on `(item_hash, meta_id)` (up to 32).
+pub fn mcp1_list_enchantments(
+    cache: Mcp1Cache,
+    item_hash: u64,
+    meta_id: u32,
+) -> Vec<(u64, u32)> needs { marrow.WorldRead } {
+    let out: Vec<(u64, u32)> = []
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return out }
+    let enchs: [marrow.ItemEnchantment; 32] = [marrow.item_enchantment_empty(); 32]
+    let n: u32 = marrow.WorldRead.item_enchantments_for(item_hash, meta_id, mut enchs)
+    let lim: u64 = if n.to_u64() < 32u64 { n.to_u64() } else { 32u64 }
+    for i in 0u64..lim {
+        if enchs[i].level > 0u32 { out.push((enchs[i].hash, enchs[i].level)) }
+    }
+    if out.is_empty() {
+        if mcp1_read_entry(cache, meta_id, component.KEY_ENCHANTMENTS) is .Some(raw) {
+            if component.decode_enchantments_payload(raw.view_of()) is .Some(xs) {
+                for i in 0u64..xs.len() {
+                    if xs[i].id is .Named(nm) {
+                        if xs[i].level > 0i32 {
+                            out.push((prim.id_hash_full(nm), xs[i].level.to_u32()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Inline `item[k=v,!k2]` -> SNBT compound parser for `component_intern_snbt`
+// ---------------------------------------------------------------------------
+
+/// Parses `ns:item` or `ns:item[k=v,!k2,...]` into `(normalized_item_id, snbt_patch_compound)`.
+/// Returns `""` for `snbt_patch_compound` when no `[...]` bracket is present.
+pub fn parse_item_with_components(raw: str) -> Option<(str, str)> {
+    let s: str = raw.trim()
+    if s.is_empty() || s.len() > 4096u64 { return .None }
+    let .Some(lb) = find_byte(s, '[') else {
+        if !is_valid_id_str(s, 128u64) { return .None }
+        let owned_s: str = s.clone()
+        let out_id: str = if is_unique_slot_name(owned_s) { move owned_s } else { "minecraft:$owned_s" }
+        return .Some((move out_id, ""))
+    }
+    if s.byte(s.len() - 1u64) != ']' || lb == 0u64 { return .None }
+    let id_part: str = s[0u64..lb].clone()
+    if !is_valid_id_str(id_part, 128u64) { return .None }
+    let inner: str = s[(lb + 1u64)..(s.len() - 1u64)].trim().clone()
+    let item_id: str = if is_unique_slot_name(id_part) { move id_part } else { "minecraft:$id_part" }
+    if inner.is_empty() {
+        return .Some((move item_id, ""))
+    }
+    let .Some(snbt) = bracket_components_to_snbt(inner) else { return .None }
+    .Some((move item_id, move snbt))
+}
+
+/// Converts `k=v,!k2,ns:k3={...}` inside `[...]` into a `DataComponentPatch.CODEC` SNBT compound.
+pub fn bracket_components_to_snbt(inner: str) -> Option<str> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inner.len() + 32u64)
+    b.push_byte('{')
+    let i: u64 = 0u64
+    let n: u64 = inner.len()
+    let first: bool = true
+    while i < n {
+        while i < n && (inner.byte(i) == ' ' || inner.byte(i) == '\t' || inner.byte(i) == ',') {
+            i += 1u64
+        }
+        if i >= n { break }
+        let removed: bool = inner.byte(i) == '!'
+        if removed { i += 1u64 }
+        let ks: u64 = i
+        while i < n && inner.byte(i) != '=' && inner.byte(i) != ',' && inner.byte(i) != ' ' {
+            i += 1u64
+        }
+        let key_raw: str = inner[ks..i].trim()
+        if !is_valid_id_str(key_raw, 128u64) { return .None }
+        let key_full: str = ensure_mc_ns(key_raw)
+        if !first { b.push_byte(',') }
+        first = false
+        while i < n && (inner.byte(i) == ' ' || inner.byte(i) == '\t') { i += 1u64 }
+        if removed {
+            if i < n && inner.byte(i) != ',' { return .None }
+            b.push_byte('"')
+            b.push_byte('!')
+            b.push_str(key_full)
+            b.push_str("\":{}")
+        } else {
+            if i >= n || inner.byte(i) != '=' { return .None }
+            i += 1u64
+            let vs: u64 = i
+            let depth: i32 = 0i32
+            let quote: u8 = 0u8
+            let esc: bool = false
+            while i < n {
+                let c: u8 = inner.byte(i)
+                if quote != 0u8 {
+                    if esc { esc = false }
+                    else if c == '\\' { esc = true }
+                    else if c == quote { quote = 0u8 }
+                } else {
+                    if c == '"' || c == '\'' { quote = c }
+                    else if c == '{' || c == '[' { depth += 1i32 }
+                    else if c == '}' || c == ']' {
+                        depth -= 1i32
+                        if depth < 0i32 { return .None }
+                    } else if c == ',' && depth == 0i32 {
+                        break
+                    }
+                }
+                i += 1u64
+            }
+            if quote != 0u8 || depth != 0i32 { return .None }
+            let val: str = inner[vs..i].trim()
+            if val.is_empty() { return .None }
+            b.push_byte('"')
+            b.push_str(key_full)
+            b.push_str("\":")
+            b.push_str(val)
+        }
+    }
+    b.push_byte('}')
+    match (try b.to_str()) {
+        .Ok { value } => .Some(move value),
+        .Err { error: _ } => .None,
+    }
+}
+
+/// Formats an `AttributeModifier` line for vanilla/in-screen tooltips (e.g. `"+4 Max Health"`).
+pub fn format_attr_tooltip_line(a: CompAttributeEntry) -> (str, u32) {
+    let is_pct: bool = a.op != .AddValue
+    let disp: f64 = if is_pct { a.amount * 100.0f64 } else { a.amount }
+    let neg: bool = disp < 0.0f64
+    let mag: f64 = if neg { 0.0f64 - disp } else { disp }
+    let scaled: i64 = std.f64.floor(mag * 100.0f64 + 0.5f64).to_i64()
+    let whole: i64 = scaled / 100i64
+    let frac: i64 = scaled % 100i64
+    let num_s: str = if frac == 0i64 {
+        "$whole"
+    } else if (frac % 10i64) == 0i64 {
+        let t: i64 = frac / 10i64
+        "$whole.$t"
+    } else if frac < 10i64 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+    let sign: str = if neg { "-" } else { "+" }
+    let pct: str = if is_pct { "%" } else { "" }
+    let label: str = pretty_attr_name(a.attribute_id)
+    let col: u32 = if neg { 0xFF5555FFu32 } else { 0x5555FFFFu32 }
+    ("$sign$num_s$pct $label", col)
+}
+
+priv fn pretty_attr_name(id: str) -> str {
+    let path: str = match find_byte(id, ':') {
+        .Some(ci) => id[(ci + 1u64)..id.len()],
+        .None => id,
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 8u64)
+    let cap: bool = true
+    for i in 0u64..path.len() {
+        let c: u8 = path.byte(i)
+        if c == '_' || c == '.' || c == '/' {
+            b.push_byte(' ')
+            cap = true
+        } else if cap && c >= 'a' && c <= 'z' {
+            b.push_byte(c - 32u8)
+            cap = false
+        } else {
+            b.push_byte(c)
+            cap = false
+        }
+    }
+    if id.len() > 12u64 && id[0u64..12u64] == "accessories:" {
+        b.push_str(" Slot")
+    }
+    match (try b.to_str()) {
+        .Ok { value } => move value,
+        .Err { error: _ } => id.clone(),
+    }
+}
+
+/// Applies a datapack item modifier (`ns:path`) or inline JSON `LootItemFunction` (or component-patch
+/// SNBT compound `{...}`) to `stack`. Returns `.Ok(new_stack)` or `.Err(reason)`.
+pub fn apply_item_modifier(
+    mut cache: Mcp1Cache,
+    mut comps: ComponentStore,
+    stack: AccessoryStack,
+    spec: str,
+) -> Result<AccessoryStack, str> needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if stack_is_empty(stack) {
+        return .Ok(stack)
+    }
+    let trimmed: str = spec.trim()
+    if trimmed.is_empty() {
+        return .Err("Empty item modifier.")
+    }
+    let first: u8 = trimmed.byte(0u64)
+    if first == '{' || first == '[' {
+        let raw: [u8] = trimmed
+        return apply_modifier_json_bytes(mut cache, mut comps, stack, raw, 0u32)
+    }
+    if !is_valid_id_str(trimmed, 192u64) {
+        return .Err("Invalid item modifier identifier: $trimmed")
+    }
+    let full: str = ensure_mc_ns(trimmed)
+    let .Some(ci) = find_byte(full, ':') else { return .Err("Invalid modifier ID.") }
+    let ns: str = full[0u64..ci]
+    let path: str = full[(ci + 1u64)..full.len()]
+    let res_id: str = "$ns:item_modifier/$path.json"
+    let .Some(bytes) = read_top_stacked_resource(marrow.DATA_DOMAIN_SERVER, res_id) else {
+        return .Err("Unknown item modifier: $full")
+    }
+    apply_modifier_json_bytes(mut cache, mut comps, stack, bytes.view_of(), 0u32)
+}
+
+priv fn apply_modifier_json_bytes(
+    mut cache: Mcp1Cache,
+    mut comps: ComponentStore,
+    stack: AccessoryStack,
+    raw: [u8],
+    depth: u32,
+) -> Result<AccessoryStack, str> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if depth > 4u32 { return .Err("Item modifier nesting too deep.") }
+    let pos: u64 = 0u64
+    json_skip_ws(raw, mut pos)
+    if pos >= raw.len() { return .Err("Empty item modifier JSON.") }
+    if raw[pos] == '[' {
+        pos += 1u64
+        let cur: AccessoryStack = stack
+        json_skip_ws(raw, mut pos)
+        if json_eat(raw, mut pos, ']') { return .Ok(cur) }
+        let steps: u32 = 0u32
+        while pos < raw.len() && steps < 32u32 {
+            steps += 1u32
+            let .Some((s0, s1)) = json_read_raw_span(raw, mut pos) else {
+                return .Err("Malformed item modifier array.")
+            }
+            match apply_modifier_json_bytes(mut cache, mut comps, cur, raw[s0..s1], depth + 1u32) {
+                .Ok(ns) => cur = ns,
+                .Err(e) => return .Err(move e),
+            }
+            if stack_is_empty(cur) { break }
+            if json_eat(raw, mut pos, ',') { continue }
+            if json_eat(raw, mut pos, ']') { break }
+            return .Err("Malformed item modifier array.")
+        }
+        return .Ok(cur)
+    }
+    if !json_eat(raw, mut pos, '{') {
+        return .Err("Expected JSON object or array for item modifier.")
+    }
+    let fn_name: str = ""
+    let has_count: bool = false
+    let count_val: f64 = 1.0f64
+    let has_damage: bool = false
+    let damage_val: f64 = 1.0f64
+    let add_flag: bool = false
+    let item_str: str = ""
+    let name_raw: str = ""
+    let comps_raw: str = ""
+    let tag_raw: str = ""
+    let enchs_raw: str = ""
+    let limit_max: i32 = -1i32
+    let limit_min: i32 = -1i32
+    let parsed_ok: bool = true
+
+    if !json_eat(raw, mut pos, '}') {
+        while pos < raw.len() {
+            let .Some(k) = json_read_str(raw, mut pos) else { parsed_ok = false; break }
+            if !json_eat(raw, mut pos, ':') { parsed_ok = false; break }
+            if k == "function" || k == "type" {
+                let .Some(v) = json_read_str(raw, mut pos) else { parsed_ok = false; break }
+                fn_name = ensure_mc_ns(v)
+            } else if k == "add" {
+                let .Some(v) = json_read_bool(raw, mut pos) else { parsed_ok = false; break }
+                add_flag = v
+            } else if k == "count" {
+                if json_read_f64(raw, mut pos) is .Some(v) {
+                    count_val = v
+                    has_count = true
+                } else if !json_skip_val(raw, mut pos, 0u32) { parsed_ok = false; break }
+            } else if k == "damage" {
+                if json_read_f64(raw, mut pos) is .Some(v) {
+                    damage_val = v
+                    has_damage = true
+                } else if !json_skip_val(raw, mut pos, 0u32) { parsed_ok = false; break }
+            } else if k == "item" {
+                let .Some(v) = json_read_str(raw, mut pos) else { parsed_ok = false; break }
+                item_str = ensure_mc_ns(v)
+            } else if k == "name" {
+                let .Some((a, b)) = json_read_raw_span(raw, mut pos) else { parsed_ok = false; break }
+                if (try std.text.from_utf8_slice(raw[a..b])) is .Ok { value } { name_raw = move value }
+            } else if k == "components" {
+                let .Some((a, b)) = json_read_raw_span(raw, mut pos) else { parsed_ok = false; break }
+                if (try std.text.from_utf8_slice(raw[a..b])) is .Ok { value } { comps_raw = move value }
+            } else if k == "tag" {
+                let .Some((a, b)) = json_read_raw_span(raw, mut pos) else { parsed_ok = false; break }
+                if (try std.text.from_utf8_slice(raw[a..b])) is .Ok { value } { tag_raw = move value }
+            } else if k == "enchantments" {
+                let .Some((a, b)) = json_read_raw_span(raw, mut pos) else { parsed_ok = false; break }
+                if (try std.text.from_utf8_slice(raw[a..b])) is .Ok { value } { enchs_raw = move value }
+            } else if k == "limit" {
+                let .Some((a, b)) = json_read_raw_span(raw, mut pos) else { parsed_ok = false; break }
+                let lp: u64 = 0u64
+                let lsub: [u8] = raw[a..b]
+                if json_eat(lsub, mut lp, '{') {
+                    while lp < lsub.len() && !json_eat(lsub, mut lp, '}') {
+                        let .Some(lk) = json_read_str(lsub, mut lp) else { break }
+                        if !json_eat(lsub, mut lp, ':') { break }
+                        if lk == "min" {
+                            if json_read_i32(lsub, mut lp) is .Some(iv) { limit_min = iv }
+                        } else if lk == "max" {
+                            if json_read_i32(lsub, mut lp) is .Some(iv) { limit_max = iv }
+                        } else {
+                            let _ = json_skip_val(lsub, mut lp, 0u32)
+                        }
+                        let _ = json_eat(lsub, mut lp, ',')
+                    }
+                }
+            } else {
+                if !json_skip_val(raw, mut pos, 0u32) { parsed_ok = false; break }
+            }
+            if json_eat(raw, mut pos, ',') { continue }
+            if json_eat(raw, mut pos, '}') { break }
+            parsed_ok = false
+            break
+        }
+    }
+
+    // If no `"function"` key (or unquoted SNBT compound), treat directly as a `DataComponentPatch` SNBT.
+    if fn_name.is_empty() || !parsed_ok {
+        let .Ok { value: snbt } = (try std.text.from_utf8_slice(raw)) else {
+            return .Err("Invalid UTF-8 in item modifier.")
+        }
+        let base: u32 = mcp1_sync_meta(mut cache, stack.meta_id)
+        let nm: u32 = marrow.WorldWrite.component_intern_snbt(base, marrow.SNBT_ITEM_COMPONENTS, snbt)
+        if nm == META_ID_INVALID {
+            return .Err("Invalid item modifier or component SNBT.")
+        }
+        let out: AccessoryStack = stack
+        out.meta_id = nm
+        out.comp_id = mcp1_resolve_comp_id(mut cache, mut comps, nm)
+        return .Ok(out)
+    }
+
+    let out: AccessoryStack = stack
+    if fn_name == "minecraft:set_count" {
+        if !has_count { return .Err("set_count requires numeric 'count'.") }
+        let delta: i32 = std.f64.floor(count_val + 0.5f64).to_i32()
+        let nc: i32 = if add_flag { out.count.to_i32() + delta } else { delta }
+        if nc <= 0i32 { return .Ok(stack_empty()) }
+        let cap: i32 = if out.max_stack > 0u16 { out.max_stack.to_i32() } else { 64i32 }
+        out.count = clamp_i32(nc, 1i32, cap).to_u32()
+        return .Ok(out)
+    }
+    if fn_name == "minecraft:limit_count" {
+        let nc: i32 = out.count.to_i32()
+        if limit_min >= 0i32 && nc < limit_min { nc = limit_min }
+        if limit_max >= 0i32 && nc > limit_max { nc = limit_max }
+        if nc <= 0i32 { return .Ok(stack_empty()) }
+        out.count = clamp_i32(nc, 1i32, 99i32).to_u32()
+        return .Ok(out)
+    }
+    if fn_name == "minecraft:set_item" {
+        if item_str.is_empty() || !is_valid_id_str(item_str, 128u64) {
+            return .Err("set_item requires valid 'item'.")
+        }
+        out.item_hash = prim.id_hash_full(item_str)
+        return .Ok(out)
+    }
+    if fn_name == "minecraft:set_damage" {
+        if !has_damage { return .Err("set_damage requires numeric 'damage'.") }
+        if out.max_damage == 0u32 { return .Ok(out) }
+        let max_f: f64 = out.max_damage.to_f64()
+        let cur_frac: f64 = 1.0f64 - (out.damage.to_f64() / max_f)
+        let rem_frac: f64 = if add_flag { cur_frac + damage_val } else { damage_val }
+        let clamped: f64 = if rem_frac < 0.0f64 { 0.0f64 } else if rem_frac > 1.0f64 { 1.0f64 } else { rem_frac }
+        let nd: u32 = std.f64.floor((1.0f64 - clamped) * max_f + 0.5f64).to_u32()
+        let .Some(nm) = mcp1_set_damage(mut cache, out.meta_id, nd) else {
+            return .Err("Failed to apply set_damage.")
+        }
+        out.damage = nd
+        out.meta_id = nm
+        return .Ok(out)
+    }
+    if fn_name == "minecraft:set_components" {
+        if comps_raw.is_empty() { return .Err("set_components requires 'components'.") }
+        let base: u32 = mcp1_sync_meta(mut cache, out.meta_id)
+        let nm: u32 = marrow.WorldWrite.component_intern_snbt(base, marrow.SNBT_ITEM_COMPONENTS, comps_raw)
+        if nm == META_ID_INVALID { return .Err("Invalid 'components' patch in set_components.") }
+        out.meta_id = nm
+        out.comp_id = mcp1_resolve_comp_id(mut cache, mut comps, nm)
+        return .Ok(out)
+    }
+    if fn_name == "minecraft:set_custom_data" {
+        if tag_raw.is_empty() { return .Err("set_custom_data requires 'tag'.") }
+        let snbt_tag: str = if tag_raw.byte(0u64) == '"' {
+            let tp: u64 = 0u64
+            let tr: [u8] = tag_raw
+            match json_read_str(tr, mut tp) { .Some(s) => move s, .None => tag_raw.clone() }
+        } else {
+            tag_raw.clone()
+        }
+        let base: u32 = mcp1_sync_meta(mut cache, out.meta_id)
+        let nm: u32 = marrow.WorldWrite.component_intern_snbt(base, marrow.SNBT_ITEM_CUSTOM_DATA, snbt_tag)
+        if nm == META_ID_INVALID { return .Err("Invalid 'tag' in set_custom_data.") }
+        out.meta_id = nm
+        return .Ok(out)
+    }
+    if fn_name == "minecraft:set_name" {
+        if name_raw.is_empty() { return .Err("set_name requires 'name'.") }
+        let patch_s: str = "{\"minecraft:custom_name\":$name_raw}"
+        let base: u32 = mcp1_sync_meta(mut cache, out.meta_id)
+        let nm: u32 = marrow.WorldWrite.component_intern_snbt(base, marrow.SNBT_ITEM_COMPONENTS, patch_s)
+        if nm == META_ID_INVALID { return .Err("Invalid 'name' in set_name.") }
+        out.meta_id = nm
+        out.flags = out.flags | STACK_FLAG_CUSTOM_NAME
+        return .Ok(out)
+    }
+    if fn_name == "minecraft:set_enchantments" {
+        if enchs_raw.is_empty() { return .Err("set_enchantments requires 'enchantments'.") }
+        let er: [u8] = enchs_raw
+        let ep: u64 = 0u64
+        if !json_eat(er, mut ep, '{') { return .Err("Invalid 'enchantments' object.") }
+        let cur_m: u32 = out.meta_id
+        while ep < er.len() && !json_eat(er, mut ep, '}') {
+            let .Some(ek) = json_read_str(er, mut ep) else { return .Err("Invalid enchantment key.") }
+            if !json_eat(er, mut ep, ':') { return .Err("Expected ':' in enchantments.") }
+            let .Some(el) = json_read_i32(er, mut ep) else { return .Err("Expected integer enchantment level.") }
+            let eid: str = ensure_mc_ns(ek)
+            let .Some(nm) = mcp1_set_enchantment(mut cache, cur_m, eid, el, add_flag) else {
+                return .Err("Failed to set enchantment $eid.")
+            }
+            cur_m = nm
+            let _ = json_eat(er, mut ep, ',')
+        }
+        out.meta_id = cur_m
+        return .Ok(out)
+    }
+    .Err("Unsupported item modifier function: $fn_name")
+}

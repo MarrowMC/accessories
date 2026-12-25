@@ -634,7 +634,7 @@ pub fn holder_consume_first_totem(mut h: EntityHolder) -> Option<AccessoryStack>
     .None
 }
 
-/// One resolved attribute modifier collected from an equipped accessory (ready for `GAP-ACC-04`).
+/// One resolved attribute modifier collected from an equipped accessory.
 pub struct ResolvedAttrMod {
     /// Attribute identifier (e.g. `"minecraft:movement_speed"`).
     pub attribute_id: str
@@ -680,9 +680,10 @@ priv fn collect_stack_attrs(
         if ash == sh || ash == h_any {
             let base_id: str = comps.entries[ci].attributes[ai].modifier_id
             let eff_id: str = if comps.entries[ci].attributes[ai].is_stackable {
-                "$base_id/$sname/$index"
+                let safe_s: str = sanitize_id_path_segment(sname)
+                sanitize_modifier_id("$base_id/$safe_s/$index")
             } else {
-                base_id.clone()
+                sanitize_modifier_id(base_id)
             }
             out.push(ResolvedAttrMod {
                 attribute_id: comps.entries[ci].attributes[ai].attribute_id.clone()

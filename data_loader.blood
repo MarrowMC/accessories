@@ -8,7 +8,7 @@ namespace accessories
 // On `snap-8a9777f1`, reads all 23 built-in `data/accessories/accessories/**`
 // JSONs from `.clot` `Assets.read_asset`; arbitrary third-party namespace/datapack
 // discovery and `/reload` stacking plug directly into `apply_*_json` once
-// `GAP-ACC-02` (`Data.list_resource_stacks`) lands.
+// `Data.list_data_resources` and `Data.read_data_resource`.
 
 /// Maximum accepted byte length for one `accessories/*.json` definition file.
 pub const MAX_DATA_JSON_BYTES: u64 = 65_536u64
@@ -1340,8 +1340,9 @@ pub fn load_registry_from_assets(
 // Bounded, fail-closed JSON scanner (RFC 8259 subset used by data definitions)
 // ---------------------------------------------------------------------------
 
+/// Skips ASCII JSON whitespace.
 @budget(max_heap_allocs: 0)
-priv fn json_skip_ws(raw: [u8], mut pos: u64) {
+pub fn json_skip_ws(raw: [u8], mut pos: u64) {
     while pos < raw.len() {
         let c: u8 = raw[pos]
         if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
@@ -1352,8 +1353,10 @@ priv fn json_skip_ws(raw: [u8], mut pos: u64) {
     }
 }
 
+/// Consumes `ch` after optional whitespace.
 @budget(max_heap_allocs: 0)
-priv fn json_eat(raw: [u8], mut pos: u64, ch: u8) -> bool {
+pub fn json_eat(raw: [u8], mut pos: u64, ch: u8) -> bool {
+    json_skip_ws(raw, mut pos)
     if pos < raw.len() && raw[pos] == ch {
         pos += 1u64
         true
@@ -1362,7 +1365,9 @@ priv fn json_eat(raw: [u8], mut pos: u64, ch: u8) -> bool {
     }
 }
 
-priv fn json_read_bool(raw: [u8], mut pos: u64) -> Option<bool> {
+/// Reads a JSON boolean literal.
+pub fn json_read_bool(raw: [u8], mut pos: u64) -> Option<bool> {
+    json_skip_ws(raw, mut pos)
     if pos + 4u64 <= raw.len()
         && raw[pos] == 't' && raw[pos + 1u64] == 'r' && raw[pos + 2u64] == 'u' && raw[pos + 3u64] == 'e'
     {
@@ -1378,7 +1383,9 @@ priv fn json_read_bool(raw: [u8], mut pos: u64) -> Option<bool> {
     .None
 }
 
-priv fn json_read_i32(raw: [u8], mut pos: u64) -> Option<i32> {
+/// Reads a JSON 32-bit signed integer.
+pub fn json_read_i32(raw: [u8], mut pos: u64) -> Option<i32> {
+    json_skip_ws(raw, mut pos)
     if pos >= raw.len() { return .None }
     let neg: bool = false
     if raw[pos] == '-' {
@@ -1403,7 +1410,9 @@ priv fn json_read_i32(raw: [u8], mut pos: u64) -> Option<i32> {
     .Some(signed.to_i32())
 }
 
-priv fn json_read_str(raw: [u8], mut pos: u64) -> Option<str> {
+/// Reads a JSON string literal.
+pub fn json_read_str(raw: [u8], mut pos: u64) -> Option<str> {
+    json_skip_ws(raw, mut pos)
     if !json_eat(raw, mut pos, '"') { return .None }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     while pos < raw.len() {
@@ -1435,7 +1444,8 @@ priv fn json_read_str(raw: [u8], mut pos: u64) -> Option<str> {
     .None
 }
 
-priv fn json_read_str_array(raw: [u8], mut pos: u64) -> Option<Vec<str>> {
+/// Reads a JSON array of strings.
+pub fn json_read_str_array(raw: [u8], mut pos: u64) -> Option<Vec<str>> {
     if !json_eat(raw, mut pos, '[') { return .None }
     let out: Vec<str> = []
     json_skip_ws(raw, mut pos)
@@ -1455,7 +1465,9 @@ priv fn json_read_str_array(raw: [u8], mut pos: u64) -> Option<Vec<str>> {
     .Some(move out)
 }
 
-priv fn json_skip_val(raw: [u8], mut pos: u64, depth: u32) -> bool {
+/// Skips any bounded JSON value.
+pub fn json_skip_val(raw: [u8], mut pos: u64, depth: u32) -> bool {
+    json_skip_ws(raw, mut pos)
     if depth > MAX_JSON_DEPTH || pos >= raw.len() { return false }
     let c: u8 = raw[pos]
     if c == '"' {
@@ -1523,4 +1535,204 @@ priv fn json_skip_val(raw: [u8], mut pos: u64, depth: u32) -> bool {
         }
     }
     false
+}
+
+/// Reads a finite JSON number as `f64`, restoring `pos` on failure.
+pub fn json_read_f64(raw: [u8], mut pos: u64) -> Option<f64> {
+    json_skip_ws(raw, mut pos)
+    let start: u64 = pos
+    while pos < raw.len() {
+        let c: u8 = raw[pos]
+        if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    if pos == start || pos - start > 64u64 {
+        pos = start
+        return .None
+    }
+    let .Ok { value: s } = (try std.text.from_utf8_slice(raw[start..pos])) else {
+        pos = start
+        return .None
+    }
+    match (try std.num.parse_f64(s)) {
+        .Ok { value } => if std.f64.is_finite(value) { .Some(value) } else { pos = start; .None },
+        .Err { error: _ } => { pos = start; .None },
+    }
+}
+
+/// Returns the trimmed byte span `(start, end)` of the next JSON value and advances `pos`.
+pub fn json_read_raw_span(raw: [u8], mut pos: u64) -> Option<(u64, u64)> {
+    json_skip_ws(raw, mut pos)
+    let start: u64 = pos
+    if !json_skip_val(raw, mut pos, 0u32) { return .None }
+    .Some((start, pos))
+}
+
+/// Lists stacked resources via `Data.list_data_resources`, returning `(id, stack_depth)` pairs.
+pub fn list_stacked_resources(domain: u8, dir_prefix: str, suffix: str) -> Vec<(str, u32)> needs { marrow.Data } {
+    let out: Vec<(str, u32)> = []
+    let empty: [u8; 0] = []
+    let attempt: u32 = 0u32
+    while attempt < 3u32 {
+        attempt += 1u32
+        let total: i64 = marrow.Data.list_data_resources(domain, dir_prefix, suffix, mut empty)
+        if total <= 0i64 || total.to_u64() > marrow.DATA_RESOURCE_MAX_BYTES {
+            return out
+        }
+        let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+        let got: i64 = marrow.Data.list_data_resources(domain, dir_prefix, suffix, mut buf.view_of_mut())
+        if got == marrow.DATA_RES_ERR_CHANGED { continue }
+        if got <= 0i64 || got > total { return out }
+        let .Ok { value: text } = (try std.text.from_utf8_slice(buf.view_of()[0u64..got.to_u64()])) else {
+            return out
+        }
+        return parse_stacked_listing(text)
+    }
+    out
+}
+
+/// Parses `"<ns>:<path>\t<stack_depth>\n"` lines returned by `Data.list_data_resources`.
+pub fn parse_stacked_listing(text: str) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    let lines: Vec<str> = text.split("\n")
+    for i in 0u64..lines.len() {
+        let ln: str = lines[i].trim()
+        if ln.is_empty() { continue }
+        let .Some(ti) = find_byte(ln, '\t') else { continue }
+        let id: str = ln[0u64..ti].trim()
+        let ds: str = ln[(ti + 1u64)..ln.len()].trim()
+        if id.is_empty() { continue }
+        let dp: Option<u64> = try std.num.parse_u64(ds)
+        if dp is .Some(d) {
+            if d > 0u64 && d <= 256u64 {
+                out.push((id.clone(), d.to_u32()))
+            }
+        }
+    }
+    out
+}
+
+/// Reads layer `stack_index` of `id` via `Data.read_data_resource`.
+pub fn read_stacked_resource(domain: u8, id: str, stack_index: u32) -> Option<Vec<u8>> needs { marrow.Data } {
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Data.read_data_resource(domain, id, stack_index, mut empty)
+    if total <= 0i64 || total.to_u64() > MAX_DATA_JSON_BYTES {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Data.read_data_resource(domain, id, stack_index, mut buf.view_of_mut())
+    if got != total { return .None }
+    .Some(move buf)
+}
+
+/// Reads the highest-precedence layer of `id` from `domain` (for single-file lookups such as item modifiers).
+pub fn read_top_stacked_resource(domain: u8, id: str) -> Option<Vec<u8>> needs { marrow.Data } {
+    let best: Option<Vec<u8>> = .None
+    let idx: u32 = 0u32
+    while idx < 32u32 {
+        match read_stacked_resource(domain, id, idx) {
+            .Some(b) => { best = .Some(move b); idx += 1u32 },
+            .None => break,
+        }
+    }
+    best
+}
+
+/// Strips `dir_prefix` and `suffix` from `"<ns>:<dir_prefix><stem><suffix>"`, returning `(ns, stem)`.
+pub fn split_resource_stem(res_id: str, dir_prefix: str, suffix: str) -> Option<(str, str)> {
+    let .Some(ci) = find_byte(res_id, ':') else { return .None }
+    let ns: str = res_id[0u64..ci]
+    let path: str = res_id[(ci + 1u64)..res_id.len()]
+    if path.len() <= dir_prefix.len() + suffix.len() { return .None }
+    if path[0u64..dir_prefix.len()] != dir_prefix { return .None }
+    let end: u64 = path.len() - suffix.len()
+    if path[end..path.len()] != suffix { return .None }
+    let stem: str = path[dir_prefix.len()..end]
+    if stem.is_empty() { return .None }
+    .Some((ns.clone(), stem.clone()))
+}
+
+/// Strips `dir_prefix` and `suffix` from `"<ns>:<dir_prefix><stem><suffix>"`, returning `"<ns>:<stem>"`.
+pub fn strip_resource_dir_id(res_id: str, dir_prefix: str, suffix: str) -> Option<str> {
+    let .Some((ns, stem)) = split_resource_stem(res_id, dir_prefix, suffix) else { return .None }
+    .Some("$ns:$stem")
+}
+
+/// Loads and stacks `data/<ns>/accessories/{slot,group,entity}/**/*.json` across all mounted mods
+/// and user datapacks (bottom-to-top via `Data.list_data_resources` / `Data.read_data_resource`).
+/// Falls back to `load_registry_from_assets` only before the server `ResourceManager` is mounted.
+pub fn load_registry_from_data(
+    modifiers: [SlotAmountModifier],
+    revision: u64,
+) -> SlotRegistry needs { marrow.Data, marrow.Assets, marrow.Core } {
+    let slot_list: Vec<(str, u32)> = list_stacked_resources(marrow.DATA_DOMAIN_SERVER, "accessories/slot", ".json")
+    let group_list: Vec<(str, u32)> = list_stacked_resources(marrow.DATA_DOMAIN_SERVER, "accessories/group", ".json")
+    let ent_list: Vec<(str, u32)> = list_stacked_resources(marrow.DATA_DOMAIN_SERVER, "accessories/entity", ".json")
+    if slot_list.is_empty() && group_list.is_empty() && ent_list.is_empty() {
+        return load_registry_from_assets(modifiers, revision)
+    }
+    let b: SlotRegistryBuilder = registry_builder_new()
+    for i in 0u64..slot_list.len() {
+        let res_id: str = slot_list[i].0
+        let depth: u32 = slot_list[i].1
+        let .Some((_ns, stem)) = split_resource_stem(res_id, "accessories/slot/", ".json") else { continue }
+        for li in 0u32..depth {
+            if read_stacked_resource(marrow.DATA_DOMAIN_SERVER, res_id, li) is .Some(bytes) {
+                if registry_builder_apply_slot_json(mut b, stem, bytes.view_of()) {
+                    b.loaded_files += 1u32
+                } else {
+                    marrow.Core.log(.Warn, "[Accessories] Failed to parse slot JSON: $res_id (layer $li)")
+                }
+            }
+        }
+    }
+    for i in 0u64..group_list.len() {
+        let res_id: str = group_list[i].0
+        let depth: u32 = group_list[i].1
+        let .Some((_ns, stem)) = split_resource_stem(res_id, "accessories/group/", ".json") else { continue }
+        for li in 0u32..depth {
+            if read_stacked_resource(marrow.DATA_DOMAIN_SERVER, res_id, li) is .Some(bytes) {
+                if registry_builder_apply_group_json(mut b, stem, bytes.view_of()) {
+                    b.loaded_files += 1u32
+                } else {
+                    marrow.Core.log(.Warn, "[Accessories] Failed to parse group JSON: $res_id (layer $li)")
+                }
+            }
+        }
+    }
+    for i in 0u64..ent_list.len() {
+        let res_id: str = ent_list[i].0
+        let depth: u32 = ent_list[i].1
+        let .Some(key) = strip_resource_dir_id(res_id, "accessories/entity/", ".json") else { continue }
+        for li in 0u32..depth {
+            if read_stacked_resource(marrow.DATA_DOMAIN_SERVER, res_id, li) is .Some(bytes) {
+                if registry_builder_apply_entity_json(mut b, key, bytes.view_of()) {
+                    b.loaded_files += 1u32
+                } else {
+                    marrow.Core.log(.Warn, "[Accessories] Failed to parse entity binding JSON: $res_id (layer $li)")
+                }
+            }
+        }
+    }
+    if b.loaded_files == 0u32 {
+        return load_registry_from_assets(modifiers, revision)
+    }
+    registry_builder_finish(mut b, modifiers, revision)
+}
+
+/// Checks `#accessories:invalid_for_redirection` and (when `require_valid_tag` is true)
+/// `#accessories:valid_for_redirection` for enchantment `ench_hash`.
+pub fn enchantment_allows_redirection(ench_hash: u64, require_valid_tag: bool) -> bool needs { marrow.Data } {
+    if ench_hash == 0u64 { return false }
+    let rk: resource.ResourceKey = resource.key_from_bits(ench_hash)
+    if marrow.Data.tag_has(prim.id_hash_full("accessories:invalid_for_redirection"), rk) {
+        return false
+    }
+    if require_valid_tag {
+        return marrow.Data.tag_has(prim.id_hash_full("accessories:valid_for_redirection"), rk)
+    }
+    true
 }

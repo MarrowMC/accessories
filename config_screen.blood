@@ -101,6 +101,7 @@ pub fn render_config_screen(mut cs: ConfigScreenState, labels: Labels) needs { m
     for ti in 0u64..4u64 {
         let tr: marrow.Rect = marrow.rect(px + 8.0f32 + ti.to_f32() * (tab_w + 2.0f32), tab_y, tab_w, 16.0f32)
         if kit_vanilla.mc_tab_sdk(th, "acc.cfg.tab.$ti", tab_labels[ti], cs.tab == ti.to_u8(), tr) {
+            ui_play_click()
             cs.tab = ti.to_u8()
             marrow.Ui.set_scroll_offset("acc.cfg.scroll", 0.0f32)
             marrow.Ui.set_focus(0u64)
@@ -239,15 +240,18 @@ pub fn render_config_screen(mut cs: ConfigScreenState, labels: Labels) needs { m
     let fy: f32 = py + ph - 23.0f32
     let bw: f32 = std.f32.floor((pw - 16.0f32 - 8.0f32) / 3.0f32)
     if kit_vanilla.mc_button_sdk(th, "acc.cfg.reset", labels.reset, true, marrow.rect(px + 8.0f32, fy, bw, 17.0f32)) {
+        ui_play_click()
         let def: Config = config_default()
         let keep_tab: u8 = cs.tab
         config_screen_begin(mut cs, def)
         cs.tab = keep_tab
     }
     if kit_vanilla.mc_button_sdk(th, "acc.cfg.cancel", labels.cancel, true, marrow.rect(px + 8.0f32 + bw + 4.0f32, fy, bw, 17.0f32)) {
+        ui_play_click()
         cs.want_cancel = true
     }
     if kit_vanilla.mc_button_sdk(th, "acc.cfg.save", labels.save, true, marrow.rect(px + 8.0f32 + (bw + 4.0f32) * 2.0f32, fy, bw, 17.0f32)) {
+        ui_play_click()
         cs.want_save = true
     }
 }

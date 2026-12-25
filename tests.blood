@@ -779,9 +779,20 @@ test "commands_and_overlay_button_placement" {
     assert parse_server_command("/accessories dump slots") is .Dump { kind: .Slots }
     assert parse_server_command("/accessories slot modifier @s ring mymod:r add 2 add_value false") is .SlotModAdd { target: _, slot: _, id: _, amount: _, op: .AddValue, persistent: false }
     assert parse_server_command("/accessories slot modifier @s ring mymod:r add NaN add_value") is .Usage { message: _ }
-    assert parse_server_command("/accessories item replace entity @s hat/0 with red_banner 1") is .ItemReplaceWith { target: _, path: _, item_id: _, count: 1u32 }
-    assert parse_server_command("/accessories enchant @s minecraft:mending 1") is .BlockedOnCore { subcommand: _, gap_id: _ }
-    assert parse_server_command("/accessories components slot add valid hat") is .BlockedOnCore { subcommand: _, gap_id: _ }
+    assert parse_server_command("/accessories item replace entity @s hat/0 with red_banner 1") is .ItemReplaceWith { target: _, path: _, item_id: _, comp_snbt: _, count: 1u32 }
+    assert parse_server_command("/accessories item replace entity @s hat/0 with red_banner[custom_name=\"Flag\"] 1") is .ItemReplaceWith { target: _, path: _, item_id: _, comp_snbt: _, count: 1u32 }
+    assert parse_server_command("/accessories item replace block ~ ~1 ~ container.0 with minecraft:elytra 1") is .ItemReplaceBlockWith { pos: _, slot: 0u16, item_id: _, comp_snbt: _, count: 1u32 }
+    assert parse_server_command("/accessories item replace entity @s hat/0 from block 1 2 3 container.4") is .ItemReplaceEntityFromBlock { target: _, path: _, src_pos: _, src_slot: 4u16, modifier: _ }
+    assert parse_server_command("/accessories item modify entity @s hat/0 {\"function\":\"minecraft:set_count\",\"count\":1}") is .ItemModifyEntity { target: _, path: _, modifier: _ }
+    assert parse_server_command("/accessories enchant @s minecraft:mending 1") is .Enchant { targets: _, enchantment: _, level: 1i32 }
+    assert parse_server_command("/accessories components slot add valid hat") is .CompSlot { add: true, is_valid: true, slot: _ }
+    assert parse_server_command("/accessories components effect/add minecraft:speed 20 10 1 true false") is .CompEffectAdd { effect_id: _, apply_delay: 20u32, duration_ticks: 200i32, amplifier: 1u8, show_particles: false, show_icon: true }
+    assert parse_server_command("/accessories components nest minecraft:totem_of_undying") is .CompNest { item_id: _, comp_snbt: _ }
+    assert parse_server_command("/accessories components stack-sizing useStackSize true") is .CompStackUseSize { value: true }
+    assert parse_server_command("/accessories components stack-sizing 16") is .CompStackSize { size: 16u16 }
+    assert parse_server_command("/accessories components attribute minecraft:max_health accessories:hp add 4 add_value ring true true") is .CompAttrAdd { attribute_id: _, modifier_id: _, amount: _, op: .AddValue, slot: _, is_stackable: true, used_in_validation: true }
+    assert parse_server_command("/accessories rendering create-renderer-stack mymod:halo minecraft:gold_nugget \"Halo\" false") is .RenderCreateStack { renderer_id: _, item_model_id: _, custom_name: _, is_bundle: false }
+    assert parse_server_command("/accessories rendering listen-to-renderer mymod:halo") is .RenderListen { renderer_id: _ }
 
     // Overlay button shifts cleanly with recipe book `left_pos`.
     let cfg: Config = config_default()
@@ -818,6 +829,13 @@ test "commands_and_overlay_button_placement" {
         return
     }
     assert bc.x == 309i32 + 96i32 && bc.y == 97i32 + 6i32
+    // Mount inventory screen -> (left + 69, top + 18).
+    info.flags = marrow.MENU_SCREEN_FLAG_MOUNT
+    let .Some(bm) = compute_injected_button(cfg, menu, info) else {
+        assert false
+        return
+    }
+    assert bm.is_mount && bm.x == 309i32 + 69i32 && bm.y == 97i32 + 18i32
     // MarrowScreen -> hidden; chest -> hidden.
     info.flags = marrow.MENU_SCREEN_FLAG_MARROW_SCREEN
     assert compute_injected_button(cfg, menu, info).is_none()
@@ -866,4 +884,202 @@ test "hot_paths_zero_heap_allocs" {
     info.image_width = 176i32
     info.image_height = 166i32
     assert hot_path_zero_alloc_probe(reg, h, cfg, vt, comps, banner, menu, info)
+}
+
+test "mcp1_components_roundtrip_and_inline_snbt" {
+    let ac: AccessoryComponents = accessory_components_empty(0u32)
+    ac.valid_slots.push("ring".clone())
+    ac.valid_slots.push("charm".clone())
+    ac.invalid_slots.push("hat".clone())
+    ac.attributes.push(CompAttributeEntry {
+        attribute_id: "minecraft:max_health".clone()
+        attribute_hash: prim.id_hash_full("minecraft:max_health")
+        modifier_id: "accessories:ruby_hp".clone()
+        modifier_hash: prim.id_hash_full("accessories:ruby_hp")
+        amount: 4.0f64
+        op: .AddValue
+        slot_name: "ring".clone()
+        slot_hash: prim.id_hash_full("ring")
+        is_stackable: true
+        used_in_slot_validation: true
+    })
+    ac.attributes.push(CompAttributeEntry {
+        attribute_id: "minecraft:movement_speed".clone()
+        attribute_hash: prim.id_hash_full("minecraft:movement_speed")
+        modifier_id: "accessories:slow".clone()
+        modifier_hash: prim.id_hash_full("accessories:slow")
+        amount: -0.15f64
+        op: .AddMultipliedTotal
+        slot_name: "any".clone()
+        slot_hash: prim.id_hash_full("any")
+        is_stackable: false
+        used_in_slot_validation: false
+    })
+    ac.stack_settings = StackSettings { use_stack_size: false, size_override: 8u16 }
+    ac.custom_renderer_id = "mymod:halo".clone()
+    ac.disable_default_render = true
+    ac.mob_effects.push(CompMobEffectEntry {
+        effect_hash: prim.id_hash_full("minecraft:speed")
+        duration_ticks: 200i32
+        apply_delay_ticks: 40u32
+        amplifier: 1u8
+        show_particles: false
+        show_icon: true
+    })
+    ac.nested.push(stack_of(prim.id_hash_full("minecraft:totem_of_undying"), 1u32, 1u16))
+
+    let raw: Vec<u8> = encode_accessory_components_patch(ac)
+    assert component.is_valid_canonical_patch(raw.view_of())
+    let bid: u32 = mcp1_blood_meta_id(raw.view_of())
+    assert bid >= META_ID_BLOOD_MIN && bid < META_ID_INVALID
+
+    let .Some(dec) = decode_accessory_components_from_patch(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert dec.valid_slots.len() == 2u64 && dec.valid_slots[0u64] == "ring"
+    assert dec.invalid_slots.len() == 1u64 && dec.invalid_slots[0u64] == "hat"
+    assert dec.attributes.len() == 2u64 && dec.attributes[0u64].amount == 4.0f64
+    assert dec.attributes[0u64].is_stackable && dec.attributes[0u64].used_in_slot_validation
+    assert dec.stack_settings.size_override == 8u16
+    assert dec.custom_renderer_id == "mymod:halo" && dec.disable_default_render
+    assert dec.mob_effects.len() == 1u64 && dec.mob_effects[0u64].amplifier == 1u8
+    assert dec.nested.len() == 1u64 && dec.nested[0u64].item_hash == prim.id_hash_full("minecraft:totem_of_undying")
+
+    let (t1, c1) = format_attr_tooltip_line(dec.attributes[0u64])
+    assert t1 == "+4 Max Health" && c1 == 0x5555FFFFu32
+    let (t2, c2) = format_attr_tooltip_line(dec.attributes[1u64])
+    assert t2 == "-15% Movement Speed" && c2 == 0xFF5555FFu32
+
+    // Inline `[components]` -> SNBT compound.
+    let .Some((id1, sn1)) = parse_item_with_components("diamond_helmet[custom_name=\"Royal, Crown\",minecraft:damage=5,!unbreakable]") else {
+        assert false
+        return
+    }
+    assert id1 == "minecraft:diamond_helmet"
+    assert sn1 == "{\"minecraft:custom_name\":\"Royal, Crown\",\"minecraft:damage\":5,\"!minecraft:unbreakable\":{}}"
+    assert parse_item_with_components("bad[unclosed=1").is_none()
+    assert parse_item_with_components("stone[a={1,2]").is_none()
+
+    // Sanitize modifier IDs with unique slot colons.
+    assert sanitize_modifier_id("foo") == "accessories:foo"
+    assert sanitize_modifier_id("mymod:hp/ns:slot/0") == "mymod:hp/ns_slot/0"
+}
+
+test "stacked_listing_custom_renderers_and_3d_attachments" {
+    let listing: Vec<(str, u32)> = parse_stacked_listing("accessories:accessories/slot/ring.json\t2\nmymod:accessories/slot/mymod/relic.json\t1\n")
+    assert listing.len() == 2u64
+    assert listing[0u64].0 == "accessories:accessories/slot/ring.json" && listing[0u64].1 == 2u32
+    let .Some((ns, stem)) = split_resource_stem(listing[1u64].0, "accessories/slot/", ".json") else {
+        assert false
+        return
+    }
+    assert ns == "mymod" && stem == "mymod/relic"
+    assert strip_resource_dir_id("mymod:accessories/render/renderer/halo.json", "accessories/render/renderer/", ".json") == .Some("mymod:halo")
+
+    // CustomRendererLoader + RendererBindingLoader JSON parsing.
+    let rreg: CustomRendererRegistry = custom_renderer_registry_new()
+    let rjson: [u8] = "{\"rendering_functions\":[{\"type\":\"transformations\",\"transformations\":[{\"type\":\"model_target\",\"model_part\":\"head\",\"side\":\"top\"},{\"type\":\"translation\",\"value\":[0.0,-0.1,0.0]},{\"type\":\"scale\",\"value\":1.5}],\"rendering_function\":{\"type\":\"item\",\"fullbright\":true}}]}"
+    let .Some(def) = parse_custom_renderer_json("mymod:halo", rjson) else {
+        assert false
+        return
+    }
+    assert !def.is_empty_renderer && def.parts.len() == 1u64
+    assert def.parts[0u64].bone == marrow.ATTACH_BONE_HEAD
+    assert (def.parts[0u64].flags & marrow.ATTACH_FLAG_FULLBRIGHT) != 0u8
+    rreg.renderers.push(move def)
+    let bjson: [u8] = "{\n  \"minecraft:gold_nugget\": \"mymod:halo\"\n}\n"
+    assert apply_renderer_binding_json(mut rreg, bjson)
+    assert find_renderer_binding(rreg, prim.id_hash_full("minecraft:gold_nugget")) == prim.id_hash_full("mymod:halo")
+
+    // Build attachments: elytra -> WINGS + HIDE_CAPE, banner in hat -> HEAD_BANNER, ring -> FIRST_PERSON_ARM, hover tint/darken/hide.
+    let cfg: Config = config_default()
+    let reg: SlotRegistry = build_default_registry(cfg.modifiers.view_of(), 1u64)
+    let h: EntityHolder = make_player_holder(reg, Uuid128 { hi: 9u64, lo: 9u64 })
+    let vt: ValidatorTable = validator_table_new()
+    let comps: ComponentStore = component_store_new()
+    let h_hat: u64 = prim.id_hash_full("hat")
+    let h_back: u64 = prim.id_hash_full("back")
+    let h_ring: u64 = prim.id_hash_full("ring")
+    let ci_hat: u64 = holder_find_container(h, h_hat) ?? 0u64
+    let ci_back: u64 = holder_find_container(h, h_back) ?? 0u64
+    let ci_ring: u64 = holder_find_container(h, h_ring) ?? 0u64
+    let ban: AccessoryStack = stack_of(prim.id_hash_full("minecraft:red_banner"), 1u32, 16u16)
+    ban.flags = STACK_FLAG_BANNER
+    let ely: AccessoryStack = stack_of(prim.id_hash_full("minecraft:elytra"), 1u32, 1u16)
+    ely.flags = STACK_FLAG_GLIDER
+    let rng: AccessoryStack = stack_of(prim.id_hash_full("minecraft:iron_nugget"), 1u32, 64u16)
+    h.containers[ci_hat].items[0u64] = ban
+    h.containers[ci_back].items[0u64] = ely
+    h.containers[ci_ring].items[0u64] = rng
+
+    let atts: Vec<marrow.EntityAttachment> = build_entity_attachments(h, cfg, vt, comps, rreg, false, 0u64, 0u32, 0u64)
+    assert atts.len() == 3u64
+    let saw_wings: bool = false
+    let saw_banner: bool = false
+    let saw_fp: bool = false
+    for i in 0u64..atts.len() {
+        if atts[i].kind == marrow.ATTACH_KIND_WINGS && (atts[i].flags & marrow.ATTACH_FLAG_HIDE_CAPE) != 0u8 { saw_wings = true }
+        if atts[i].kind == marrow.ATTACH_KIND_HEAD_BANNER && atts[i].bone == marrow.ATTACH_BONE_HEAD { saw_banner = true }
+        if (atts[i].flags & marrow.ATTACH_FLAG_FIRST_PERSON_ARM) != 0u8 { saw_fp = true }
+    }
+    assert saw_wings && saw_banner && saw_fp
+
+    // Hovering hat/0 hides unhovered when render_unhovered == false, and sets FULLBRIGHT on hat/0.
+    cfg.screen.unhovered.render_unhovered = false
+    let hov_atts: Vec<marrow.EntityAttachment> = build_entity_attachments(h, cfg, vt, comps, rreg, true, h_hat, 0u32, 5u64)
+    assert hov_atts.len() == 1u64
+    assert (hov_atts[0u64].flags & marrow.ATTACH_FLAG_FULLBRIGHT) != 0u8
+}
+
+test "craft_output_entity_equip_dispenser_and_proto_v2" {
+    let u: Uuid128 = Uuid128 { hi: 5u64, lo: 6u64 }
+    let sess: MenuSession = menu_session_new(1u32, u, u, 0u64, prim.id_hash_full("minecraft:player"), 1u32, false)
+    let pinv: Vec<AccessoryStack> = Vec.filled<AccessoryStack>(PLAYER_INV_SLOTS, stack_empty())
+    let h_log: u64 = prim.id_hash_full("minecraft:oak_log")
+    let h_plank: u64 = prim.id_hash_full("minecraft:oak_planks")
+    let h_bucket: u64 = prim.id_hash_full("minecraft:bucket")
+    sess.craft[0u64] = stack_of(h_log, 2u32, 64u16)
+    let rems: [AccessoryStack; 4] = [stack_of(h_bucket, 1u32, 16u16), stack_empty(), stack_empty(), stack_empty()]
+    let inv_chg: bool = false
+    let drops: Vec<AccessoryStack> = []
+    assert apply_craft_output_once(mut sess, mut pinv.view_of_mut(), stack_of(h_plank, 4u32, 64u16), rems, .Left, mut inv_chg, mut drops)
+    assert sess.carried.item_hash == h_plank && sess.carried.count == 4u32
+    assert sess.craft[0u64].count == 1u32
+    assert inv_chg && pinv[0u64].item_hash == h_bucket && drops.is_empty()
+
+    // Non-player entity equipment click (saddle on horse: bit 7).
+    sess.carried = stack_of(prim.id_hash_full("minecraft:saddle"), 1u32, 1u16)
+    sess.carried.equip_slot = marrow.ITEM_EQUIP_SADDLE
+    sess.target_equip_mask = (1u8 << marrow.ENTITY_SADDLE) | (1u8 << marrow.ENTITY_ARMOR_BODY)
+    let eo: ClickOutcome = apply_entity_equip_click(mut sess, mut pinv.view_of_mut(), marrow.ENTITY_SADDLE, false, .Left)
+    assert eo.changed && eo.entity_equip_changed && stack_is_empty(sess.carried)
+    assert sess.target_equip[5u64].item_hash == prim.id_hash_full("minecraft:saddle")
+    // Reject wrong slot (head not in mask).
+    let bad: ClickOutcome = apply_entity_equip_click(mut sess, mut pinv.view_of_mut(), marrow.ENTITY_ARMOR_HEAD, false, .Left)
+    assert !bad.changed
+
+    // Dispenser auto-equip.
+    let cfg: Config = config_default()
+    let reg: SlotRegistry = build_default_registry(cfg.modifiers.view_of(), 1u64)
+    let h: EntityHolder = make_player_holder(reg, u)
+    let vt: ValidatorTable = validator_table_new()
+    let comps: ComponentStore = component_store_new()
+    let ban: AccessoryStack = stack_of(prim.id_hash_full("minecraft:red_banner"), 3u32, 16u16)
+    ban.flags = STACK_FLAG_BANNER
+    let ctx: EngineCtx = engine_ctx_self(false, false)
+    assert attempt_equip_from_dispenser(ban, mut h, reg, cfg.content, vt, comps, ctx).is_some()
+    assert holder_is_equipped(h, ban.item_hash)
+
+    // Protocol v2 round-trip for new packets.
+    let p_act: Vec<u8> = encode_s2c(.ItemActivation { item_hash: 42u64, meta_id: 7u32 })
+    assert decode_s2c(p_act.view_of()) is .Some(.ItemActivation { item_hash: 42u64, meta_id: 7u32 })
+    let p_mcp: Vec<u8> = encode_s2c(.SyncMcp1 { meta_id: 0x8000_0005u32, bytes: [1u8, 2u8, 3u8, 4u8] })
+    assert decode_s2c(p_mcp.view_of()) is .Some(.SyncMcp1 { meta_id: 0x8000_0005u32, bytes: _ })
+    let p_rr: Vec<u8> = encode_s2c(.ReloadRenderers { listen_id: "mymod:halo".clone() })
+    assert decode_s2c(p_rr.view_of()) is .Some(.ReloadRenderers { listen_id: _ })
+    let p_eq: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 3u32, target: .EntityEquip { equip_slot: marrow.ENTITY_SADDLE }, kind: .Left })
+    assert decode_c2s(p_eq.view_of()) is .Some(.SlotClick { screen_rev: 3u32, target: .EntityEquip { equip_slot: 7u8 }, kind: .Left })
+    let p_cl: Vec<u8> = encode_c2s(.ScreenClose { screen_rev: 3u32, keep_client_screen: true })
+    assert decode_c2s(p_cl.view_of()) is .Some(.ScreenClose { screen_rev: 3u32, keep_client_screen: true })
 }

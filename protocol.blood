@@ -9,7 +9,7 @@ namespace accessories
 pub const PROTO_MAGIC: u16 = 0x4341u16
 
 /// Current wire protocol version.
-pub const PROTO_VERSION: u8 = 1u8
+pub const PROTO_VERSION: u8 = 2u8
 
 /// Maximum accepted C2S packet length in bytes.
 pub const MAX_C2S_BYTES: u64 = 1024u64
@@ -42,13 +42,17 @@ priv const S2C_SYNC_SESSION: u8 = 5u8
 priv const S2C_ACCESSORY_BREAK: u8 = 6u8
 priv const S2C_INVALIDATE_CACHE: u8 = 7u8
 priv const S2C_FEEDBACK: u8 = 8u8
+priv const S2C_ITEM_ACTIVATION: u8 = 9u8
+priv const S2C_SYNC_MCP1: u8 = 10u8
+priv const S2C_RELOAD_RENDERERS: u8 = 11u8
 
 /// Client-to-server packet (never carries untrusted item stacks).
 pub enum C2sPacket {
     /// Request opening `AccessoriesScreen` (`target_entity_bits == 0` for self).
     ScreenOpen { pub target_entity_bits: u64, pub target_look_entity: bool }
     /// Notify server to close the active `AccessoriesScreen` and refund carried/crafting stacks.
-    ScreenClose { pub screen_rev: u32 }
+    /// When `keep_client_screen` is true, the client is transitioning to a vanilla screen (e.g. Back -> InventoryScreen).
+    ScreenClose { pub screen_rev: u32, pub keep_client_screen: bool }
     /// Perform one validated click inside the active `AccessoriesScreen`.
     SlotClick { pub screen_rev: u32, pub target: ClickTarget, pub kind: ClickKind }
     /// Perform a drag-paint distribution across player/craft slots.
@@ -92,13 +96,22 @@ pub enum S2cPacket {
         pub carried: AccessoryStack
         pub craft: [AccessoryStack; 4]
         pub craft_out: AccessoryStack
+        pub target_equip_mask: u8
+        pub target_equip: [AccessoryStack; 6]
+        pub target_name: str
     }
     /// Notify clients that an equipped accessory broke (`AccessoryBreak`).
     AccessoryBreak { pub entity_id: u32, pub slot_hash: u64, pub index: u32, pub item_hash: u64 }
     /// Invalidate cached client-side entity slot lookup (`InvalidateEntityCache`).
     InvalidateCache { pub entity_id: u32 }
-    /// Transient command/status feedback message (displayed as a sharp HUD toast until `FW-GAP-06` lands).
+    /// Transient client status notice (displayed as a sharp HUD toast).
     Feedback { pub is_error: bool, pub text: str }
+    /// Trigger vanilla floating item-activation animation (e.g. Totem of Undying).
+    ItemActivation { pub item_hash: u64, pub meta_id: u32 }
+    /// Push a canonical `MCP1` component patch so the client can intern it for rendering and tooltips.
+    SyncMcp1 { pub meta_id: u32, pub bytes: Vec<u8> }
+    /// Notify clients to reload data-driven custom renderers and update the active watch ID.
+    ReloadRenderers { pub listen_id: str }
 }
 
 /// Returns the canonical `xxh64` channel hash for `accessories:c2s`.
@@ -136,9 +149,10 @@ pub fn encode_c2s(pkt: C2sPacket) -> Vec<u8> {
             b.push_u64_le(target_entity_bits)
             b.push_byte(if target_look_entity { 1u8 } else { 0u8 })
         },
-        .ScreenClose { screen_rev } => {
+        .ScreenClose { screen_rev, keep_client_screen } => {
             put_hdr(mut b, C2S_SCREEN_CLOSE)
             b.push_u32_le(screen_rev)
+            b.push_byte(if keep_client_screen { 1u8 } else { 0u8 })
         },
         .SlotClick { screen_rev, target, kind } => {
             put_hdr(mut b, C2S_SLOT_CLICK)
@@ -160,6 +174,10 @@ pub fn encode_c2s(pkt: C2sPacket) -> Vec<u8> {
                 },
                 .CraftOutput => b.push_byte(3u8),
                 .Outside => b.push_byte(4u8),
+                .EntityEquip { equip_slot } => {
+                    b.push_byte(5u8)
+                    b.push_byte(equip_slot)
+                },
             }
             match kind {
                 .Left => b.push_byte(0u8),
@@ -217,7 +235,9 @@ pub fn decode_c2s(raw: [u8]) -> Option<C2sPacket> {
         C2sPacket.ScreenOpen { target_entity_bits: eb, target_look_entity: lk == 1u8 }
     } else if tag == C2S_SCREEN_CLOSE {
         let .Some(rev) = br_u32(raw, mut pos) else { return .None }
-        C2sPacket.ScreenClose { screen_rev: rev }
+        let .Some(kb) = br_u8(raw, mut pos) else { return .None }
+        if kb > 1u8 { return .None }
+        C2sPacket.ScreenClose { screen_rev: rev, keep_client_screen: kb == 1u8 }
     } else if tag == C2S_SLOT_CLICK {
         let .Some(rev) = br_u32(raw, mut pos) else { return .None }
         let .Some(tk) = br_u8(raw, mut pos) else { return .None }
@@ -239,6 +259,10 @@ pub fn decode_c2s(raw: [u8]) -> Option<C2sPacket> {
             ClickTarget.CraftOutput
         } else if tk == 4u8 {
             ClickTarget.Outside
+        } else if tk == 5u8 {
+            let .Some(eq) = br_u8(raw, mut pos) else { return .None }
+            if eq < marrow.ENTITY_ARMOR_FEET || eq > marrow.ENTITY_SADDLE { return .None }
+            ClickTarget.EntityEquip { equip_slot: eq }
         } else {
             return .None
         }
@@ -331,7 +355,7 @@ pub fn encode_s2c(pkt: S2cPacket) -> Vec<u8> {
             bw_put_str(mut b, join_csv(content.valid_totem_slots.view_of()))
             bw_put_str(mut b, join_csv(content.valid_banner_slots.view_of()))
         },
-        .SyncSession { open, screen_rev, target_uuid, target_entity_bits, target_type_hash, is_self, carried, craft, craft_out } => {
+        .SyncSession { open, screen_rev, target_uuid, target_entity_bits, target_type_hash, is_self, carried, craft, craft_out, target_equip_mask, target_equip, target_name } => {
             put_hdr(mut b, S2C_SYNC_SESSION)
             let flags: u8 = (if open { 1u8 } else { 0u8 }) | (if is_self { 2u8 } else { 0u8 })
             b.push_byte(flags)
@@ -343,6 +367,9 @@ pub fn encode_s2c(pkt: S2cPacket) -> Vec<u8> {
             bw_put_stack(mut b, carried)
             for i in 0u64..CRAFT_GRID_SLOTS { bw_put_stack(mut b, craft[i]) }
             bw_put_stack(mut b, craft_out)
+            b.push_byte(target_equip_mask)
+            for i in 0u64..6u64 { bw_put_stack(mut b, target_equip[i]) }
+            bw_put_str(mut b, target_name)
         },
         .AccessoryBreak { entity_id, slot_hash, index, item_hash } => {
             put_hdr(mut b, S2C_ACCESSORY_BREAK)
@@ -362,6 +389,22 @@ pub fn encode_s2c(pkt: S2cPacket) -> Vec<u8> {
             let n: u64 = if raw_t.len() > 256u64 { 256u64 } else { raw_t.len() }
             b.push_u16_le(n.to_u16())
             if n > 0u64 { b.push_bytes(raw_t[0u64..n]) }
+        },
+        .ItemActivation { item_hash, meta_id } => {
+            put_hdr(mut b, S2C_ITEM_ACTIVATION)
+            b.push_u64_le(item_hash)
+            b.push_u32_le(meta_id)
+        },
+        .SyncMcp1 { meta_id, bytes } => {
+            put_hdr(mut b, S2C_SYNC_MCP1)
+            b.push_u32_le(meta_id)
+            let n: u64 = if bytes.len() > MAX_CACHED_MCP1_BYTES { 0u64 } else { bytes.len() }
+            b.push_u32_le(n.to_u32())
+            if n > 0u64 { b.push_bytes(bytes.view_of()[0u64..n]) }
+        },
+        .ReloadRenderers { listen_id } => {
+            put_hdr(mut b, S2C_RELOAD_RENDERERS)
+            bw_put_str(mut b, listen_id)
         },
     }
     std.bytes.Bytes.into_vec(move b)
@@ -427,6 +470,13 @@ pub fn decode_s2c(raw: [u8]) -> Option<S2cPacket> {
             craft[i] = cs
         }
         let .Some(cout) = br_stack(raw, mut pos) else { return .None }
+        let .Some(emask) = br_u8(raw, mut pos) else { return .None }
+        let teq: [AccessoryStack; 6] = [stack_empty(); 6]
+        for i in 0u64..6u64 {
+            let .Some(es) = br_stack(raw, mut pos) else { return .None }
+            teq[i] = es
+        }
+        let .Some(tname) = br_str(raw, mut pos, 128u64) else { return .None }
         S2cPacket.SyncSession {
             open: (flags & 1u8) != 0u8
             screen_rev: rev
@@ -437,6 +487,9 @@ pub fn decode_s2c(raw: [u8]) -> Option<S2cPacket> {
             carried: car
             craft: craft
             craft_out: cout
+            target_equip_mask: emask
+            target_equip: teq
+            target_name: move tname
         }
     } else if tag == S2C_ACCESSORY_BREAK {
         let .Some(eid) = br_u32(raw, mut pos) else { return .None }
@@ -452,6 +505,21 @@ pub fn decode_s2c(raw: [u8]) -> Option<S2cPacket> {
         if eb > 1u8 { return .None }
         let .Some(txt) = br_str(raw, mut pos, 256u64) else { return .None }
         S2cPacket.Feedback { is_error: eb == 1u8, text: move txt }
+    } else if tag == S2C_ITEM_ACTIVATION {
+        let .Some(ih) = br_u64(raw, mut pos) else { return .None }
+        let .Some(mid) = br_u32(raw, mut pos) else { return .None }
+        S2cPacket.ItemActivation { item_hash: ih, meta_id: mid }
+    } else if tag == S2C_SYNC_MCP1 {
+        let .Some(mid) = br_u32(raw, mut pos) else { return .None }
+        let .Some(blen_u) = br_u32(raw, mut pos) else { return .None }
+        let blen: u64 = blen_u.to_u64()
+        if blen == 0u64 || blen > MAX_CACHED_MCP1_BYTES || pos + blen != raw.len() { return .None }
+        let data: Vec<u8> = clone_bytes(raw[pos..(pos + blen)])
+        pos += blen
+        S2cPacket.SyncMcp1 { meta_id: mid, bytes: move data }
+    } else if tag == S2C_RELOAD_RENDERERS {
+        let .Some(lid) = br_str(raw, mut pos, 192u64) else { return .None }
+        S2cPacket.ReloadRenderers { listen_id: move lid }
     } else {
         return .None
     }

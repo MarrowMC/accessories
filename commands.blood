@@ -2,7 +2,7 @@ namespace accessories
 
 // Complete parser for upstream `/accessories` commands (`AccessoriesCommands`
 // and `AccessoriesItemCommands`) plus client-side `/accessories config`.
-// Every server subcommand requires `CommandEvent.perm_level >= 2` (`LEVEL_GAMEMASTERS`).
+// Every server subcommand (except `config`) requires `CommandEvent.perm_level >= 2`.
 
 /// Toggleable vanilla-item feature in `/accessories feature <enable|disable> <feature>`.
 @derive(Copy, Eq)
@@ -26,6 +26,32 @@ pub enum DumpKind {
     EntityBindings
 }
 
+/// Parsed block coordinate token supporting absolute integers and `~` / `~offset`.
+@derive(Copy, Eq)
+pub struct CmdCoord {
+    /// `true` when prefixed with `~`.
+    pub relative: bool
+    /// Integer coordinate or offset.
+    pub value: i32
+}
+
+/// Resolves a `CmdCoord` relative to `origin`.
+@budget(max_heap_allocs: 0)
+pub fn resolve_cmd_coord(c: CmdCoord, origin: i32) -> i32 {
+    if c.relative { origin + c.value } else { c.value }
+}
+
+/// Parsed 3D block position in `/accessories item ... block <x> <y> <z>`.
+@derive(Copy, Eq)
+pub struct CmdBlockPos {
+    /// X coordinate.
+    pub x: CmdCoord
+    /// Y coordinate.
+    pub y: CmdCoord
+    /// Z coordinate.
+    pub z: CmdCoord
+}
+
 /// Parsed client-side `/accessories` command.
 @derive(Copy, Eq)
 pub enum ClientCmd {
@@ -39,6 +65,8 @@ pub enum ClientCmd {
 pub enum ServerCmd {
     /// Not an `/accessories` command.
     Ignore
+    /// `/accessories config` (normally intercepted client-side; returns a note if sent from console).
+    ConfigNote
     /// `/accessories edit [entity]`
     Edit { pub target: str }
     /// `/accessories feature <enable|disable> <banner|glider|totem>`
@@ -55,19 +83,66 @@ pub enum ServerCmd {
     SlotModRemove { pub target: str, pub slot: str, pub id: str }
     /// `/accessories slot modifier <entity> <slot> <id> get [scale]`
     SlotModGet { pub target: str, pub slot: str, pub id: str, pub scale: f64 }
-    /// `/accessories item replace entity <entity> <path> with <item> [count]`
-    ItemReplaceWith { pub target: str, pub path: str, pub item_id: str, pub count: u32 }
-    /// `/accessories item replace entity <entity> <path> from entity <src> <src_path>`
-    ItemReplaceFromEntity { pub target: str, pub path: str, pub src: str, pub src_path: str }
-    /// Valid upstream subcommand that cannot execute without a missing Marrow core primitive (fails closed cleanly).
-    BlockedOnCore { pub subcommand: str, pub gap_id: str }
+    /// `/accessories item replace entity <entity> <path> with <item[components]> [count]`
+    ItemReplaceWith { pub target: str, pub path: str, pub item_id: str, pub comp_snbt: str, pub count: u32 }
+    /// `/accessories item replace entity <entity> <path> from entity <src> <src_path> [modifier]`
+    ItemReplaceFromEntity { pub target: str, pub path: str, pub src: str, pub src_path: str, pub modifier: str }
+    /// `/accessories item replace entity <entity> <path> from block <x> <y> <z> <slot> [modifier]`
+    ItemReplaceEntityFromBlock { pub target: str, pub path: str, pub src_pos: CmdBlockPos, pub src_slot: u16, pub modifier: str }
+    /// `/accessories item replace block <x> <y> <z> <slot> with <item[components]> [count]`
+    ItemReplaceBlockWith { pub pos: CmdBlockPos, pub slot: u16, pub item_id: str, pub comp_snbt: str, pub count: u32 }
+    /// `/accessories item replace block <x> <y> <z> <slot> from entity <src> <src_path> [modifier]`
+    ItemReplaceBlockFromEntity { pub pos: CmdBlockPos, pub slot: u16, pub src: str, pub src_path: str, pub modifier: str }
+    /// `/accessories item replace block <x> <y> <z> <slot> from block <sx> <sy> <sz> <src_slot> [modifier]`
+    ItemReplaceBlockFromBlock { pub pos: CmdBlockPos, pub slot: u16, pub src_pos: CmdBlockPos, pub src_slot: u16, pub modifier: str }
+    /// `/accessories item modify entity <entity> <path> <modifier>`
+    ItemModifyEntity { pub target: str, pub path: str, pub modifier: str }
+    /// `/accessories item modify block <x> <y> <z> <slot> <modifier>`
+    ItemModifyBlock { pub pos: CmdBlockPos, pub slot: u16, pub modifier: str }
+    /// `/accessories enchant <targets> <enchantment> [level]`
+    Enchant { pub targets: str, pub enchantment: str, pub level: i32 }
+    /// `/accessories components effect/add <effect> [applyDelay] [seconds] [amplifier] [hideParticles] [hideIcon]`
+    CompEffectAdd {
+        pub effect_id: str
+        pub apply_delay: u32
+        pub duration_ticks: i32
+        pub amplifier: u8
+        pub show_particles: bool
+        pub show_icon: bool
+    }
+    /// `/accessories components nest <item[components]>`
+    CompNest { pub item_id: str, pub comp_snbt: str }
+    /// `/accessories components slot <add|remove> <valid|invalid> <slot>`
+    CompSlot { pub add: bool, pub is_valid: bool, pub slot: str }
+    /// `/accessories components stack-sizing useStackSize <bool>`
+    CompStackUseSize { pub value: bool }
+    /// `/accessories components stack-sizing <size>`
+    CompStackSize { pub size: u16 }
+    /// `/accessories components attribute <attr> <id> add <amount> <op> <slot> <isStackable> [usedInSlotValidation]`
+    CompAttrAdd {
+        pub attribute_id: str
+        pub modifier_id: str
+        pub amount: f64
+        pub op: AttrOp
+        pub slot: str
+        pub is_stackable: bool
+        pub used_in_validation: bool
+    }
+    /// `/accessories components attribute <attr> <id> remove`
+    CompAttrRemove { pub attribute_id: str, pub modifier_id: str }
+    /// `/accessories rendering create-renderer-stack <renderer_id> <item_model_id> <custom_name> [is_bundle]`
+    RenderCreateStack { pub renderer_id: str, pub item_model_id: str, pub custom_name: str, pub is_bundle: bool }
+    /// `/accessories rendering listen-to-renderer [renderer_id]`
+    RenderListen { pub renderer_id: str }
     /// Syntax error with concise usage text.
     Usage { pub message: str }
 }
 
-priv fn tokenize_cmd(raw: str) -> Vec<str> {
+/// Quote- and bracket-aware command tokenizer so inline `[components]`, JSON
+/// item modifiers, and quoted display names stay intact as single tokens.
+pub fn tokenize_cmd(raw: str) -> Vec<str> {
     let trimmed: str = raw.trim()
-    if trimmed.is_empty() || trimmed.len() > 512u64 {
+    if trimmed.is_empty() || trimmed.len() > 4096u64 {
         return []
     }
     let start: u64 = if trimmed.byte(0u64) == '/' { 1u64 } else { 0u64 }
@@ -80,12 +155,36 @@ priv fn tokenize_cmd(raw: str) -> Vec<str> {
         }
         if i >= n { break }
         let tok_start: u64 = i
-        while i < n && trimmed.byte(i) != ' ' && trimmed.byte(i) != '\t' {
+        let depth: i32 = 0i32
+        let quote: u8 = 0u8
+        let esc: bool = false
+        while i < n {
+            let c: u8 = trimmed.byte(i)
+            if quote != 0u8 {
+                if esc { esc = false }
+                else if c == '\\' { esc = true }
+                else if c == quote { quote = 0u8 }
+            } else {
+                if c == '"' || c == '\'' { quote = c }
+                else if c == '[' || c == '{' { depth += 1i32 }
+                else if (c == ']' || c == '}') && depth > 0i32 { depth -= 1i32 }
+                else if (c == ' ' || c == '\t') && depth == 0i32 { break }
+            }
             i += 1u64
         }
         out.push(trimmed[tok_start..i].clone())
     }
     out
+}
+
+priv fn unquote_tok(s: str) -> str {
+    if s.len() >= 2u64 {
+        let q: u8 = s.byte(0u64)
+        if (q == '"' || q == '\'') && s.byte(s.len() - 1u64) == q {
+            return s[1u64..(s.len() - 1u64)].clone()
+        }
+    }
+    s.clone()
 }
 
 /// Parses a client-side command before it is sent to the server.
@@ -104,10 +203,60 @@ priv fn parse_finite_f64(s: str) -> Option<f64> {
     }
 }
 
+priv fn parse_i32_tok(s: str) -> Option<i32> {
+    let p: Option<i64> = try std.num.parse_i64(s)
+    match p {
+        .Some(v) => if v >= -30_000_000i64 && v <= 30_000_000i64 { .Some(v.to_i32()) } else { .None },
+        .None => .None,
+    }
+}
+
 priv fn parse_bool_tok(s: str) -> Option<bool> {
     if s == "true" { .Some(true) }
     else if s == "false" { .Some(false) }
     else { .None }
+}
+
+priv fn parse_coord(s: str) -> Option<CmdCoord> {
+    if s.is_empty() { return .None }
+    if s.byte(0u64) == '~' {
+        if s.len() == 1u64 { return .Some(CmdCoord { relative: true, value: 0i32 }) }
+        let .Some(v) = parse_i32_tok(s[1u64..s.len()]) else { return .None }
+        return .Some(CmdCoord { relative: true, value: v })
+    }
+    let .Some(v) = parse_i32_tok(s) else { return .None }
+    .Some(CmdCoord { relative: false, value: v })
+}
+
+priv fn parse_block_pos(toks: [str], off: u64) -> Option<CmdBlockPos> {
+    if off + 3u64 > toks.len() { return .None }
+    let .Some(x) = parse_coord(toks[off]) else { return .None }
+    let .Some(y) = parse_coord(toks[off + 1u64]) else { return .None }
+    let .Some(z) = parse_coord(toks[off + 2u64]) else { return .None }
+    .Some(CmdBlockPos { x: x, y: y, z: z })
+}
+
+/// Parses a vanilla container slot token (`container.0`, `0`, `contents`).
+pub fn parse_container_slot_tok(s: str) -> Option<u16> {
+    if s == "contents" { return .Some(0u16) }
+    let num_s: str = if s.len() > 10u64 && s[0u64..10u64] == "container." {
+        s[10u64..s.len()]
+    } else {
+        s
+    }
+    let p: Option<u64> = try std.num.parse_u64(num_s)
+    match p {
+        .Some(v) => if v <= 512u64 { .Some(v.to_u16()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn parse_count_tok(s: str) -> Option<u32> {
+    let p: Option<u64> = try std.num.parse_u64(s)
+    match p {
+        .Some(v) => if v >= 1u64 && v <= 99u64 { .Some(v.to_u32()) } else { .None },
+        .None => .None,
+    }
 }
 
 /// Parses a server-side `/accessories ...` command string.
@@ -120,13 +269,12 @@ pub fn parse_server_command(raw: str) -> ServerCmd {
         return .Usage { message: "Usage: /accessories <edit|feature|dump|slot|item|enchant|components|rendering|config>" }
     }
     let sub: str = toks[1u64]
+    if sub == "config" {
+        return .ConfigNote
+    }
     if sub == "edit" {
-        if toks.len() == 2u64 {
-            return .Edit { target: "" }
-        }
-        if toks.len() == 3u64 {
-            return .Edit { target: toks[2u64].clone() }
-        }
+        if toks.len() == 2u64 { return .Edit { target: "" } }
+        if toks.len() == 3u64 { return .Edit { target: toks[2u64].clone() } }
         return .Usage { message: "Usage: /accessories edit [entity]" }
     }
     if sub == "feature" {
@@ -151,21 +299,11 @@ pub fn parse_server_command(raw: str) -> ServerCmd {
         if toks[2u64] == "entity_bindings" { return .Dump { kind: .EntityBindings } }
         return .Usage { message: "Unknown dump target; expected slots, groups, or entity_bindings." }
     }
-    if sub == "slot" {
-        return parse_slot_cmd(toks.view_of())
-    }
-    if sub == "item" {
-        return parse_item_cmd(toks.view_of())
-    }
-    if sub == "enchant" {
-        return .BlockedOnCore { subcommand: "enchant", gap_id: "GAP-ACC-08" }
-    }
-    if sub == "components" {
-        return .BlockedOnCore { subcommand: "components", gap_id: "GAP-ACC-08" }
-    }
-    if sub == "rendering" {
-        return .BlockedOnCore { subcommand: "rendering", gap_id: "GAP-ACC-03" }
-    }
+    if sub == "slot" { return parse_slot_cmd(toks.view_of()) }
+    if sub == "item" { return parse_item_cmd(toks.view_of()) }
+    if sub == "enchant" { return parse_enchant_cmd(toks.view_of()) }
+    if sub == "components" { return parse_components_cmd(toks.view_of()) }
+    if sub == "rendering" { return parse_rendering_cmd(toks.view_of()) }
     .Usage { message: "Unknown /accessories subcommand: $sub" }
 }
 
@@ -178,53 +316,37 @@ priv fn parse_slot_cmd(toks: [str]) -> ServerCmd {
             return .Usage { message: "Usage: /accessories slot get <entity> <slot> [scale]" }
         }
         let scale: f64 = if toks.len() == 6u64 {
-            let .Some(v) = parse_finite_f64(toks[5u64]) else {
-                return .Usage { message: "Invalid scale number." }
-            }
+            let .Some(v) = parse_finite_f64(toks[5u64]) else { return .Usage { message: "Invalid scale number." } }
             v
-        } else {
-            1.0f64
-        }
-        return .SlotGet { target: toks[3u64].clone(), slot: toks[4u64].clone(), scale: scale }
+        } else { 1.0f64 }
+        return .SlotGet { target: toks[3u64].clone(), slot: unquote_tok(toks[4u64]), scale: scale }
     }
     if toks[2u64] == "modifier" {
         if toks.len() >= 5u64 && toks[3u64] == "clear" {
-            if toks.len() == 5u64 {
-                return .SlotModClear { target: toks[4u64].clone(), slot: "" }
-            }
-            if toks.len() == 6u64 {
-                return .SlotModClear { target: toks[4u64].clone(), slot: toks[5u64].clone() }
-            }
+            if toks.len() == 5u64 { return .SlotModClear { target: toks[4u64].clone(), slot: "" } }
+            if toks.len() == 6u64 { return .SlotModClear { target: toks[4u64].clone(), slot: unquote_tok(toks[5u64]) } }
             return .Usage { message: "Usage: /accessories slot modifier clear <entity> [slot]" }
         }
         if toks.len() < 7u64 {
             return .Usage { message: "Usage: /accessories slot modifier <entity> <slot> <id> <add|remove|get> ..." }
         }
         let target: str = toks[3u64].clone()
-        let slot: str = toks[4u64].clone()
+        let slot: str = unquote_tok(toks[4u64])
         let id: str = toks[5u64].clone()
-        if !is_valid_id_str(id, 128u64) {
-            return .Usage { message: "Invalid modifier identifier." }
-        }
+        if !is_valid_id_str(id, 128u64) { return .Usage { message: "Invalid modifier identifier." } }
         let action: str = toks[6u64]
         if action == "add" {
             if toks.len() != 9u64 && toks.len() != 10u64 {
                 return .Usage { message: "Usage: /accessories slot modifier <entity> <slot> <id> add <amount> <add_value|add_multiplied_base|add_multiplied_total> [is_persistent]" }
             }
-            let .Some(amt) = parse_finite_f64(toks[7u64]) else {
-                return .Usage { message: "Invalid modifier amount." }
-            }
+            let .Some(amt) = parse_finite_f64(toks[7u64]) else { return .Usage { message: "Invalid modifier amount." } }
             let .Some(op) = attr_op_parse(toks[8u64]) else {
                 return .Usage { message: "Invalid operation; expected add_value, add_multiplied_base, or add_multiplied_total." }
             }
             let persistent: bool = if toks.len() == 10u64 {
-                let .Some(pv) = parse_bool_tok(toks[9u64]) else {
-                    return .Usage { message: "Expected true or false for is_persistent." }
-                }
+                let .Some(pv) = parse_bool_tok(toks[9u64]) else { return .Usage { message: "Expected true or false for is_persistent." } }
                 pv
-            } else {
-                true
-            }
+            } else { true }
             return .SlotModAdd { target: move target, slot: move slot, id: move id, amount: amt, op: op, persistent: persistent }
         }
         if action == "remove" && toks.len() == 7u64 {
@@ -232,13 +354,9 @@ priv fn parse_slot_cmd(toks: [str]) -> ServerCmd {
         }
         if action == "get" && (toks.len() == 7u64 || toks.len() == 8u64) {
             let scale: f64 = if toks.len() == 8u64 {
-                let .Some(v) = parse_finite_f64(toks[7u64]) else {
-                    return .Usage { message: "Invalid scale number." }
-                }
+                let .Some(v) = parse_finite_f64(toks[7u64]) else { return .Usage { message: "Invalid scale number." } }
                 v
-            } else {
-                1.0f64
-            }
+            } else { 1.0f64 }
             return .SlotModGet { target: move target, slot: move slot, id: move id, scale: scale }
         }
         return .Usage { message: "Usage: /accessories slot modifier <entity> <slot> <id> <add|remove|get> ..." }
@@ -247,58 +365,253 @@ priv fn parse_slot_cmd(toks: [str]) -> ServerCmd {
 }
 
 priv fn parse_item_cmd(toks: [str]) -> ServerCmd {
-    if toks.len() < 3u64 {
-        return .Usage { message: "Usage: /accessories item <replace|modify> ..." }
+    if toks.len() < 4u64 {
+        return .Usage { message: "Usage: /accessories item <replace|modify> <entity|block> ..." }
     }
     if toks[2u64] == "modify" {
-        return .BlockedOnCore { subcommand: "item modify", gap_id: "GAP-ACC-08" }
-    }
-    if toks[2u64] == "replace" && toks.len() >= 4u64 {
-        if toks[3u64] == "block" {
-            return .BlockedOnCore { subcommand: "item replace block", gap_id: "tomsstorage GAP-01" }
+        if toks[3u64] == "entity" && toks.len() == 7u64 {
+            return .ItemModifyEntity {
+                target: toks[4u64].clone()
+                path: unquote_tok(toks[5u64])
+                modifier: toks[6u64].clone()
+            }
         }
+        if toks[3u64] == "block" && toks.len() == 9u64 {
+            let .Some(bp) = parse_block_pos(toks, 4u64) else { return .Usage { message: "Invalid block position." } }
+            let .Some(sl) = parse_container_slot_tok(toks[7u64]) else { return .Usage { message: "Invalid container slot." } }
+            return .ItemModifyBlock { pos: bp, slot: sl, modifier: toks[8u64].clone() }
+        }
+        return .Usage { message: "Usage: /accessories item modify <entity <target> <slot/idx>|block <x> <y> <z> <slot>> <modifier>" }
+    }
+    if toks[2u64] == "replace" {
         if toks[3u64] == "entity" && toks.len() >= 8u64 {
             let target: str = toks[4u64].clone()
-            let path: str = toks[5u64].clone()
+            let path: str = unquote_tok(toks[5u64])
             if toks[6u64] == "with" && (toks.len() == 8u64 || toks.len() == 9u64) {
-                let raw_item: str = toks[7u64]
-                if !is_valid_id_str(raw_item, 128u64) {
-                    return .Usage { message: "Invalid item identifier (component syntax requires GAP-ACC-08)." }
+                let .Some((item_id, snbt)) = parse_item_with_components(toks[7u64]) else {
+                    return .Usage { message: "Invalid item or [components] syntax." }
                 }
-                let item_id: str = if is_unique_slot_name(raw_item) { raw_item.clone() } else { "minecraft:$raw_item" }
                 let count: u32 = if toks.len() == 9u64 {
-                    let parsed_c: Option<u64> = try std.num.parse_u64(toks[8u64])
-                    match parsed_c {
-                        .Some(value) => {
-                            if value < 1u64 || value > 99u64 {
-                                return .Usage { message: "Count must be between 1 and 99." }
-                            }
-                            value.to_u32()
-                        },
-                        .None => return .Usage { message: "Invalid count." },
-                    }
-                } else {
-                    1u32
-                }
-                return .ItemReplaceWith { target: move target, path: move path, item_id: move item_id, count: count }
+                    let .Some(c) = parse_count_tok(toks[8u64]) else { return .Usage { message: "Count must be between 1 and 99." } }
+                    c
+                } else { 1u32 }
+                return .ItemReplaceWith { target: move target, path: move path, item_id: move item_id, comp_snbt: move snbt, count: count }
             }
             if toks[6u64] == "from" && toks.len() >= 10u64 {
-                if toks[7u64] == "block" {
-                    return .BlockedOnCore { subcommand: "item replace entity from block", gap_id: "tomsstorage GAP-01" }
-                }
-                if toks[7u64] == "entity" {
-                    if toks.len() == 10u64 {
-                        return .ItemReplaceFromEntity {
-                            target: move target
-                            path: move path
-                            src: toks[8u64].clone()
-                            src_path: toks[9u64].clone()
-                        }
+                if toks[7u64] == "entity" && (toks.len() == 10u64 || toks.len() == 11u64) {
+                    let mod_s: str = if toks.len() == 11u64 { toks[10u64].clone() } else { "" }
+                    return .ItemReplaceFromEntity {
+                        target: move target
+                        path: move path
+                        src: toks[8u64].clone()
+                        src_path: unquote_tok(toks[9u64])
+                        modifier: move mod_s
                     }
-                    return .BlockedOnCore { subcommand: "item replace ... <modifier>", gap_id: "GAP-ACC-08" }
+                }
+                if toks[7u64] == "block" && (toks.len() == 12u64 || toks.len() == 13u64) {
+                    let .Some(sp) = parse_block_pos(toks, 8u64) else { return .Usage { message: "Invalid source block position." } }
+                    let .Some(ssl) = parse_container_slot_tok(toks[11u64]) else { return .Usage { message: "Invalid source container slot." } }
+                    let mod_s: str = if toks.len() == 13u64 { toks[12u64].clone() } else { "" }
+                    return .ItemReplaceEntityFromBlock {
+                        target: move target, path: move path, src_pos: sp, src_slot: ssl, modifier: move mod_s,
+                    }
+                }
+            }
+        }
+        if toks[3u64] == "block" && toks.len() >= 10u64 {
+            let .Some(bp) = parse_block_pos(toks, 4u64) else { return .Usage { message: "Invalid block position." } }
+            let .Some(sl) = parse_container_slot_tok(toks[7u64]) else { return .Usage { message: "Invalid container slot." } }
+            if toks[8u64] == "with" && (toks.len() == 10u64 || toks.len() == 11u64) {
+                let .Some((item_id, snbt)) = parse_item_with_components(toks[9u64]) else {
+                    return .Usage { message: "Invalid item or [components] syntax." }
+                }
+                let count: u32 = if toks.len() == 11u64 {
+                    let .Some(c) = parse_count_tok(toks[10u64]) else { return .Usage { message: "Count must be between 1 and 99." } }
+                    c
+                } else { 1u32 }
+                return .ItemReplaceBlockWith { pos: bp, slot: sl, item_id: move item_id, comp_snbt: move snbt, count: count }
+            }
+            if toks[8u64] == "from" && toks.len() >= 12u64 {
+                if toks[9u64] == "entity" && (toks.len() == 12u64 || toks.len() == 13u64) {
+                    let mod_s: str = if toks.len() == 13u64 { toks[12u64].clone() } else { "" }
+                    return .ItemReplaceBlockFromEntity {
+                        pos: bp, slot: sl, src: toks[10u64].clone(), src_path: unquote_tok(toks[11u64]), modifier: move mod_s,
+                    }
+                }
+                if toks[9u64] == "block" && (toks.len() == 14u64 || toks.len() == 15u64) {
+                    let .Some(sp) = parse_block_pos(toks, 10u64) else { return .Usage { message: "Invalid source block position." } }
+                    let .Some(ssl) = parse_container_slot_tok(toks[13u64]) else { return .Usage { message: "Invalid source container slot." } }
+                    let mod_s: str = if toks.len() == 15u64 { toks[14u64].clone() } else { "" }
+                    return .ItemReplaceBlockFromBlock { pos: bp, slot: sl, src_pos: sp, src_slot: ssl, modifier: move mod_s }
                 }
             }
         }
     }
-    .Usage { message: "Usage: /accessories item replace entity <entity> <slot/idx> <with <item> [count]|from entity <src> <slot/idx>>" }
+    .Usage { message: "Usage: /accessories item replace <entity <t> <slot/idx>|block <x> <y> <z> <slot>> <with <item> [count]|from <entity|block> ... [modifier]>" }
+}
+
+priv fn parse_enchant_cmd(toks: [str]) -> ServerCmd {
+    if toks.len() != 4u64 && toks.len() != 5u64 {
+        return .Usage { message: "Usage: /accessories enchant <targets> <enchantment> [level]" }
+    }
+    let raw_e: str = toks[3u64]
+    if !is_valid_id_str(raw_e, 128u64) {
+        return .Usage { message: "Invalid enchantment identifier." }
+    }
+    let lvl: i32 = if toks.len() == 5u64 {
+        let .Some(v) = parse_i32_tok(toks[4u64]) else { return .Usage { message: "Invalid enchantment level." } }
+        if v < 0i32 || v > 255i32 { return .Usage { message: "Enchantment level must be 0..255." } }
+        v
+    } else { 1i32 }
+    .Enchant { targets: toks[2u64].clone(), enchantment: ensure_mc_ns(raw_e), level: lvl }
+}
+
+priv fn parse_components_cmd(toks: [str]) -> ServerCmd {
+    if toks.len() < 3u64 {
+        return .Usage { message: "Usage: /accessories components <effect/add|nest|slot|stack-sizing|attribute> ..." }
+    }
+    let sub: str = toks[2u64]
+    let is_eff_slash: bool = sub == "effect/add"
+    let is_eff_pair: bool = sub == "effect" && toks.len() >= 4u64 && toks[3u64] == "add"
+    if is_eff_slash || is_eff_pair {
+        let base: u64 = if is_eff_slash { 3u64 } else { 4u64 }
+        if toks.len() <= base || toks.len() > base + 6u64 {
+            return .Usage { message: "Usage: /accessories components effect/add <effect> [applyDelay] [seconds] [amplifier] [hideParticles] [hideIcon]" }
+        }
+        let eff_raw: str = toks[base]
+        if !is_valid_id_str(eff_raw, 128u64) { return .Usage { message: "Invalid mob effect identifier." } }
+        let delay: u32 = if toks.len() > base + 1u64 {
+            let .Some(v) = parse_i32_tok(toks[base + 1u64]) else { return .Usage { message: "Invalid applyDelay." } }
+            if v < 1i32 || v > 1_000_000i32 { return .Usage { message: "applyDelay must be 1..1000000." } }
+            v.to_u32()
+        } else { 20u32 }
+        let secs: i32 = if toks.len() > base + 2u64 {
+            let .Some(v) = parse_i32_tok(toks[base + 2u64]) else { return .Usage { message: "Invalid seconds." } }
+            if v < -1i32 || v == 0i32 || v > 1_000_000i32 { return .Usage { message: "seconds must be -1 or 1..1000000." } }
+            v
+        } else { -1i32 }
+        let amp: u8 = if toks.len() > base + 3u64 {
+            let .Some(v) = parse_i32_tok(toks[base + 3u64]) else { return .Usage { message: "Invalid amplifier." } }
+            if v < 0i32 || v > 255i32 { return .Usage { message: "amplifier must be 0..255." } }
+            v.to_u8()
+        } else { 0u8 }
+        let hide_p: bool = if toks.len() > base + 4u64 {
+            let .Some(v) = parse_bool_tok(toks[base + 4u64]) else { return .Usage { message: "Invalid hideParticles boolean." } }
+            v
+        } else { secs == -1i32 }
+        let hide_i: bool = if toks.len() > base + 5u64 {
+            let .Some(v) = parse_bool_tok(toks[base + 5u64]) else { return .Usage { message: "Invalid hideIcon boolean." } }
+            v
+        } else { false }
+        let dur_ticks: i32 = if secs < 0i32 { -1i32 } else { secs * 20i32 }
+        return .CompEffectAdd {
+            effect_id: ensure_mc_ns(eff_raw)
+            apply_delay: delay
+            duration_ticks: dur_ticks
+            amplifier: amp
+            show_particles: !hide_p
+            show_icon: !hide_i
+        }
+    }
+    if sub == "nest" {
+        if toks.len() != 4u64 { return .Usage { message: "Usage: /accessories components nest <item>" } }
+        let .Some((iid, snbt)) = parse_item_with_components(toks[3u64]) else {
+            return .Usage { message: "Invalid item or [components] syntax." }
+        }
+        return .CompNest { item_id: move iid, comp_snbt: move snbt }
+    }
+    if sub == "slot" {
+        if toks.len() != 6u64 { return .Usage { message: "Usage: /accessories components slot <add|remove> <valid|invalid> <slot>" } }
+        let add: bool = if toks[3u64] == "add" { true }
+            else if toks[3u64] == "remove" { false }
+            else { return .Usage { message: "Expected 'add' or 'remove'." } }
+        let is_valid: bool = if toks[4u64] == "valid" { true }
+            else if toks[4u64] == "invalid" { false }
+            else { return .Usage { message: "Expected 'valid' or 'invalid'." } }
+        let sl: str = unquote_tok(toks[5u64])
+        if !is_valid_id_str(sl, 128u64) { return .Usage { message: "Invalid slot name." } }
+        return .CompSlot { add: add, is_valid: is_valid, slot: move sl }
+    }
+    if sub == "stack-sizing" {
+        if toks.len() == 5u64 && toks[3u64] == "useStackSize" {
+            let .Some(v) = parse_bool_tok(toks[4u64]) else { return .Usage { message: "Expected true or false." } }
+            return .CompStackUseSize { value: v }
+        }
+        if toks.len() == 4u64 {
+            let .Some(v) = parse_i32_tok(toks[3u64]) else { return .Usage { message: "Invalid stack size." } }
+            if v < 0i32 || v > 99i32 { return .Usage { message: "Stack size must be 0..99." } }
+            return .CompStackSize { size: v.to_u16() }
+        }
+        return .Usage { message: "Usage: /accessories components stack-sizing <useStackSize <bool>|<size>>" }
+    }
+    if sub == "attribute" {
+        if toks.len() < 6u64 {
+            return .Usage { message: "Usage: /accessories components attribute <attribute> <id> <add|remove> ..." }
+        }
+        let attr_raw: str = toks[3u64]
+        let mid_raw: str = toks[4u64]
+        if !is_valid_id_str(attr_raw, 128u64) || !is_valid_id_str(mid_raw, 128u64) {
+            return .Usage { message: "Invalid attribute or modifier identifier." }
+        }
+        let attr_id: str = ensure_mc_ns(attr_raw)
+        let mod_id: str = sanitize_modifier_id(mid_raw)
+        if toks[5u64] == "remove" && toks.len() == 6u64 {
+            return .CompAttrRemove { attribute_id: move attr_id, modifier_id: move mod_id }
+        }
+        if toks[5u64] == "add" && (toks.len() == 10u64 || toks.len() == 11u64) {
+            let .Some(amt) = parse_finite_f64(toks[6u64]) else { return .Usage { message: "Invalid amount." } }
+            let .Some(op) = attr_op_parse(toks[7u64]) else { return .Usage { message: "Invalid operation." } }
+            let sl: str = unquote_tok(toks[8u64])
+            if !is_valid_id_str(sl, 128u64) { return .Usage { message: "Invalid slot name." } }
+            let .Some(stk) = parse_bool_tok(toks[9u64]) else { return .Usage { message: "Invalid isStackable boolean." } }
+            let uiv: bool = if toks.len() == 11u64 {
+                let .Some(v) = parse_bool_tok(toks[10u64]) else { return .Usage { message: "Invalid usedInSlotValidation boolean." } }
+                v
+            } else { false }
+            return .CompAttrAdd {
+                attribute_id: move attr_id
+                modifier_id: move mod_id
+                amount: amt
+                op: op
+                slot: move sl
+                is_stackable: stk
+                used_in_validation: uiv
+            }
+        }
+        return .Usage { message: "Usage: /accessories components attribute <attr> <id> <add <amount> <op> <slot> <isStackable> [usedInSlotValidation]|remove>" }
+    }
+    .Usage { message: "Usage: /accessories components <effect/add|nest|slot|stack-sizing|attribute> ..." }
+}
+
+priv fn parse_rendering_cmd(toks: [str]) -> ServerCmd {
+    if toks.len() < 3u64 {
+        return .Usage { message: "Usage: /accessories rendering <create-renderer-stack|listen-to-renderer> ..." }
+    }
+    if toks[2u64] == "create-renderer-stack" {
+        if toks.len() != 6u64 && toks.len() != 7u64 {
+            return .Usage { message: "Usage: /accessories rendering create-renderer-stack <renderer_id> <item_model_id> <custom_name> [is_bundle]" }
+        }
+        if !is_valid_id_str(toks[3u64], 192u64) || !is_valid_id_str(toks[4u64], 192u64) {
+            return .Usage { message: "Invalid renderer_id or item_model_id." }
+        }
+        let is_bundle: bool = if toks.len() == 7u64 {
+            let .Some(v) = parse_bool_tok(toks[6u64]) else { return .Usage { message: "Invalid is_bundle boolean." } }
+            v
+        } else { false }
+        return .RenderCreateStack {
+            renderer_id: ensure_mc_ns(toks[3u64])
+            item_model_id: ensure_mc_ns(toks[4u64])
+            custom_name: toks[5u64].clone()
+            is_bundle: is_bundle
+        }
+    }
+    if toks[2u64] == "listen-to-renderer" {
+        if toks.len() == 3u64 { return .RenderListen { renderer_id: "" } }
+        if toks.len() == 4u64 {
+            if !is_valid_id_str(toks[3u64], 192u64) { return .Usage { message: "Invalid renderer_id." } }
+            return .RenderListen { renderer_id: ensure_mc_ns(toks[3u64]) }
+        }
+        return .Usage { message: "Usage: /accessories rendering listen-to-renderer [renderer_id]" }
+    }
+    .Usage { message: "Usage: /accessories rendering <create-renderer-stack|listen-to-renderer> ..." }
 }
