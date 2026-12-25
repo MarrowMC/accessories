@@ -160,40 +160,7 @@ Mod {
                                             kind: .String
                                             suggestions: ["anklet", "back", "belt", "cape", "charm", "face", "hand", "hat", "necklace", "ring", "shoes", "wrist"]
                                             children: [
-                                                Arg {
-                                                    name: "id"
-                                                    kind: .Ident
-                                                    children: [
-                                                        Literal {
-                                                            name: "add"
-                                                            children: [
-                                                                Arg {
-                                                                    name: "amount"
-                                                                    kind: .Double
-                                                                    children: [
-                                                                        Arg {
-                                                                            name: "operation"
-                                                                            kind: .Word
-                                                                            executable: true
-                                                                            suggestions: ["add_value", "add_multiplied_base", "add_multiplied_total"]
-                                                                            children: [
-                                                                                Arg { name: "is_persistent", kind: .Bool, executable: true }
-                                                                            ]
-                                                                        }
-                                                                    ]
-                                                                }
-                                                            ]
-                                                        },
-                                                        Literal { name: "remove", executable: true },
-                                                        Literal {
-                                                            name: "get"
-                                                            executable: true
-                                                            children: [
-                                                                Arg { name: "scale", kind: .Double, executable: true }
-                                                            ]
-                                                        }
-                                                    ]
-                                                }
+                                                Arg { name: "args", kind: .Greedy, executable: true }
                                             ]
                                         }
                                     ]
