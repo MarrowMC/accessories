@@ -1,0 +1,44 @@
+namespace accessories
+
+// Declarative MCNT content registration for Accessories.
+// Upstream Accessories adds zero blocks, zero items, and zero entities; it
+// registers two keybinds in category `accessories:main` (default GLFW H = 72).
+
+/// Minecraft resource namespace shared by all Accessories assets, data, and tags.
+pub const RES_NS: str = "accessories"
+
+/// Keybind category identifier registered into Minecraft `KeyMapping.Category`.
+pub const KEYBIND_CATEGORY_MAIN: str = "accessories:main"
+
+/// Keybind path for opening the local player's Accessories screen (`key.accessories.open_accessories_screen`).
+pub const KEYBIND_OPEN_SCREEN_PATH: str = "open_accessories_screen"
+
+/// Keybind path for opening a targeted entity's Accessories screen (`key.accessories.open_others_accessories_screen`).
+pub const KEYBIND_OPEN_OTHERS_PATH: str = "open_others_accessories_screen"
+
+/// Default GLFW key code for both upstream Accessories keybinds (`GLFW_KEY_H = 72`).
+pub const KEYBIND_DEFAULT_KEY: u32 = marrow.KEY_H
+
+/// Registers Accessories' `TBL_KEYBIND` entries into `pack` for `marrow fuse` MCNT harvesting.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    pack.add_keybind(RES_NS, KEYBIND_OPEN_SCREEN_PATH, KEYBIND_CATEGORY_MAIN, content.KeybindDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        category_off: 0u32
+        category_len: 0u32
+        default_key: KEYBIND_DEFAULT_KEY.to_u16()
+        mod_mask: 0u16
+        context: content.KEYCTX_UNIVERSAL
+    })
+    pack.add_keybind(RES_NS, KEYBIND_OPEN_OTHERS_PATH, KEYBIND_CATEGORY_MAIN, content.KeybindDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        category_off: 0u32
+        category_len: 0u32
+        default_key: KEYBIND_DEFAULT_KEY.to_u16()
+        mod_mask: 0u16
+        context: content.KEYCTX_INGAME
+    })
+}

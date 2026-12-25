@@ -1,0 +1,526 @@
+namespace accessories
+
+// Versioned, bounded, exact-length binary wire protocol for `accessories:c2s`
+// and `accessories:s2c`, plus a per-player server-side C2S rate limiter.
+//
+// Zero client-supplied item stacks are ever accepted on C2S packets.
+
+/// 2-byte protocol magic (`"AC"`).
+pub const PROTO_MAGIC: u16 = 0x4341u16
+
+/// Current wire protocol version.
+pub const PROTO_VERSION: u8 = 1u8
+
+/// Maximum accepted C2S packet length in bytes.
+pub const MAX_C2S_BYTES: u64 = 1024u64
+
+/// Maximum accepted S2C packet length in bytes.
+pub const MAX_S2C_BYTES: u64 = 61_440u64
+
+/// Maximum C2S packets accepted per player within one 20-tick (1 second) window.
+pub const RATE_LIMIT_MAX_PER_SEC: u32 = 64u32
+
+/// Rate-limit window length in server ticks.
+pub const RATE_LIMIT_WINDOW_TICKS: u64 = 20u64
+
+/// C2S message tag constants.
+priv const C2S_SCREEN_OPEN: u8 = 1u8
+priv const C2S_SCREEN_CLOSE: u8 = 2u8
+priv const C2S_SLOT_CLICK: u8 = 3u8
+priv const C2S_QUICK_CRAFT: u8 = 4u8
+priv const C2S_COSMETIC_TOGGLE: u8 = 5u8
+priv const C2S_SYNC_OPTIONS: u8 = 6u8
+priv const C2S_NUKE: u8 = 7u8
+priv const C2S_REQUEST_SYNC: u8 = 8u8
+
+/// S2C message tag constants.
+priv const S2C_SYNC_HOLDER: u8 = 1u8
+priv const S2C_SYNC_SLOT_DELTA: u8 = 2u8
+priv const S2C_SYNC_OPTIONS: u8 = 3u8
+priv const S2C_SYNC_OVERRIDES: u8 = 4u8
+priv const S2C_SYNC_SESSION: u8 = 5u8
+priv const S2C_ACCESSORY_BREAK: u8 = 6u8
+priv const S2C_INVALIDATE_CACHE: u8 = 7u8
+priv const S2C_FEEDBACK: u8 = 8u8
+
+/// Client-to-server packet (never carries untrusted item stacks).
+pub enum C2sPacket {
+    /// Request opening `AccessoriesScreen` (`target_entity_bits == 0` for self).
+    ScreenOpen { pub target_entity_bits: u64, pub target_look_entity: bool }
+    /// Notify server to close the active `AccessoriesScreen` and refund carried/crafting stacks.
+    ScreenClose { pub screen_rev: u32 }
+    /// Perform one validated click inside the active `AccessoriesScreen`.
+    SlotClick { pub screen_rev: u32, pub target: ClickTarget, pub kind: ClickKind }
+    /// Perform a drag-paint distribution across player/craft slots.
+    QuickCraft { pub screen_rev: u32, pub drag_mode: u8, pub targets: Vec<u16> }
+    /// Toggle render visibility dot on `(slot_hash, index)` of the active target (`0` = self).
+    CosmeticToggle { pub screen_rev: u32, pub slot_hash: u64, pub index: u32 }
+    /// Sync updated `PlayerOptions` for the sending player.
+    SyncOptions { pub options: PlayerOptions }
+    /// Creative-only: clear all equipped accessories on the sending player (`NukeAccessories`).
+    NukeAccessories
+    /// Request full resync of the sending player's holder, options, and server overrides.
+    RequestSync
+}
+
+/// Server-to-client packet.
+pub enum S2cPacket {
+    /// Full holder sync for `entity_id` (`SyncEntireContainer`).
+    SyncHolder { pub entity_id: u32, pub is_self: bool, pub holder: EntityHolder }
+    /// Single-slot delta sync (`SyncContainerData`).
+    SyncSlotDelta {
+        pub entity_id: u32
+        pub slot_hash: u64
+        pub index: u32
+        pub item: AccessoryStack
+        pub cosmetic: AccessoryStack
+        pub visible: bool
+        pub rev: u64
+    }
+    /// Sync authoritative `PlayerOptions` (`SyncPlayerOptions`).
+    SyncOptions { pub options: PlayerOptions }
+    /// Sync server-authoritative `ContentOptions` (`SyncServerOverrideOption`).
+    SyncOverrides { pub content: ContentOptions }
+    /// Sync open-screen session state (carried cursor, 2x2 craft grid, target, revision).
+    SyncSession {
+        pub open: bool
+        pub screen_rev: u32
+        pub target_uuid: Uuid128
+        pub target_entity_bits: u64
+        pub target_type_hash: u64
+        pub is_self: bool
+        pub carried: AccessoryStack
+        pub craft: [AccessoryStack; 4]
+        pub craft_out: AccessoryStack
+    }
+    /// Notify clients that an equipped accessory broke (`AccessoryBreak`).
+    AccessoryBreak { pub entity_id: u32, pub slot_hash: u64, pub index: u32, pub item_hash: u64 }
+    /// Invalidate cached client-side entity slot lookup (`InvalidateEntityCache`).
+    InvalidateCache { pub entity_id: u32 }
+    /// Transient command/status feedback message (displayed as a sharp HUD toast until `FW-GAP-06` lands).
+    Feedback { pub is_error: bool, pub text: str }
+}
+
+/// Returns the canonical `xxh64` channel hash for `accessories:c2s`.
+@budget(max_heap_allocs: 0)
+pub fn chan_c2s() -> u64 {
+    marrow.channel_hash(NET_CHAN_C2S_NAME)
+}
+
+/// Returns the canonical `xxh64` channel hash for `accessories:s2c`.
+@budget(max_heap_allocs: 0)
+pub fn chan_s2c() -> u64 {
+    marrow.channel_hash(NET_CHAN_S2C_NAME)
+}
+
+priv fn put_hdr(mut b: std.bytes.Bytes, tag: u8) {
+    b.push_u16_le(PROTO_MAGIC)
+    b.push_byte(PROTO_VERSION)
+    b.push_byte(tag)
+}
+
+priv fn read_hdr(raw: [u8], mut pos: u64) -> Option<u8> {
+    let .Some(m) = br_u16(raw, mut pos) else { return .None }
+    let .Some(v) = br_u8(raw, mut pos) else { return .None }
+    let .Some(t) = br_u8(raw, mut pos) else { return .None }
+    if m != PROTO_MAGIC || v != PROTO_VERSION { return .None }
+    .Some(t)
+}
+
+/// Encodes a `C2sPacket` into wire bytes.
+pub fn encode_c2s(pkt: C2sPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    match pkt {
+        .ScreenOpen { target_entity_bits, target_look_entity } => {
+            put_hdr(mut b, C2S_SCREEN_OPEN)
+            b.push_u64_le(target_entity_bits)
+            b.push_byte(if target_look_entity { 1u8 } else { 0u8 })
+        },
+        .ScreenClose { screen_rev } => {
+            put_hdr(mut b, C2S_SCREEN_CLOSE)
+            b.push_u32_le(screen_rev)
+        },
+        .SlotClick { screen_rev, target, kind } => {
+            put_hdr(mut b, C2S_SLOT_CLICK)
+            b.push_u32_le(screen_rev)
+            match target {
+                .PlayerInv { slot } => {
+                    b.push_byte(0u8)
+                    b.push_u16_le(slot)
+                },
+                .Accessory { slot_hash, index, cosmetic } => {
+                    b.push_byte(1u8)
+                    b.push_u64_le(slot_hash)
+                    b.push_u32_le(index)
+                    b.push_byte(if cosmetic { 1u8 } else { 0u8 })
+                },
+                .CraftInput { slot } => {
+                    b.push_byte(2u8)
+                    b.push_byte(slot)
+                },
+                .CraftOutput => b.push_byte(3u8),
+                .Outside => b.push_byte(4u8),
+            }
+            match kind {
+                .Left => b.push_byte(0u8),
+                .Right => b.push_byte(1u8),
+                .QuickMove => b.push_byte(2u8),
+                .HotbarSwap { bar_slot } => {
+                    b.push_byte(3u8)
+                    b.push_byte(bar_slot)
+                },
+                .Drop { full_stack } => {
+                    b.push_byte(4u8)
+                    b.push_byte(if full_stack { 1u8 } else { 0u8 })
+                },
+                .Clone => b.push_byte(5u8),
+                .PickupAllMatching => b.push_byte(6u8),
+            }
+        },
+        .QuickCraft { screen_rev, drag_mode, targets } => {
+            put_hdr(mut b, C2S_QUICK_CRAFT)
+            b.push_u32_le(screen_rev)
+            b.push_byte(drag_mode)
+            let n: u64 = if targets.len() > 40u64 { 40u64 } else { targets.len() }
+            b.push_byte(n.to_u8())
+            for i in 0u64..n { b.push_u16_le(targets[i]) }
+        },
+        .CosmeticToggle { screen_rev, slot_hash, index } => {
+            put_hdr(mut b, C2S_COSMETIC_TOGGLE)
+            b.push_u32_le(screen_rev)
+            b.push_u64_le(slot_hash)
+            b.push_u32_le(index)
+        },
+        .SyncOptions { options } => {
+            put_hdr(mut b, C2S_SYNC_OPTIONS)
+            bw_put_options(mut b, options)
+        },
+        .NukeAccessories => {
+            put_hdr(mut b, C2S_NUKE)
+        },
+        .RequestSync => {
+            put_hdr(mut b, C2S_REQUEST_SYNC)
+        },
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes a `C2sPacket`, failing closed on bad magic/version, truncation, trailing bytes, or out-of-range fields.
+pub fn decode_c2s(raw: [u8]) -> Option<C2sPacket> {
+    if raw.len() < 4u64 || raw.len() > MAX_C2S_BYTES { return .None }
+    let pos: u64 = 0u64
+    let .Some(tag) = read_hdr(raw, mut pos) else { return .None }
+    let pkt: C2sPacket = if tag == C2S_SCREEN_OPEN {
+        let .Some(eb) = br_u64(raw, mut pos) else { return .None }
+        let .Some(lk) = br_u8(raw, mut pos) else { return .None }
+        if lk > 1u8 { return .None }
+        C2sPacket.ScreenOpen { target_entity_bits: eb, target_look_entity: lk == 1u8 }
+    } else if tag == C2S_SCREEN_CLOSE {
+        let .Some(rev) = br_u32(raw, mut pos) else { return .None }
+        C2sPacket.ScreenClose { screen_rev: rev }
+    } else if tag == C2S_SLOT_CLICK {
+        let .Some(rev) = br_u32(raw, mut pos) else { return .None }
+        let .Some(tk) = br_u8(raw, mut pos) else { return .None }
+        let target: ClickTarget = if tk == 0u8 {
+            let .Some(slot) = br_u16(raw, mut pos) else { return .None }
+            if slot.to_u64() >= PLAYER_INV_SLOTS { return .None }
+            ClickTarget.PlayerInv { slot: slot }
+        } else if tk == 1u8 {
+            let .Some(sh) = br_u64(raw, mut pos) else { return .None }
+            let .Some(idx) = br_u32(raw, mut pos) else { return .None }
+            let .Some(cb) = br_u8(raw, mut pos) else { return .None }
+            if sh == 0u64 || idx >= MAX_SLOTS_PER_TYPE || cb > 1u8 { return .None }
+            ClickTarget.Accessory { slot_hash: sh, index: idx, cosmetic: cb == 1u8 }
+        } else if tk == 2u8 {
+            let .Some(slot) = br_u8(raw, mut pos) else { return .None }
+            if slot.to_u64() >= CRAFT_GRID_SLOTS { return .None }
+            ClickTarget.CraftInput { slot: slot }
+        } else if tk == 3u8 {
+            ClickTarget.CraftOutput
+        } else if tk == 4u8 {
+            ClickTarget.Outside
+        } else {
+            return .None
+        }
+        let .Some(kk) = br_u8(raw, mut pos) else { return .None }
+        let kind: ClickKind = if kk == 0u8 { ClickKind.Left }
+        else if kk == 1u8 { ClickKind.Right }
+        else if kk == 2u8 { ClickKind.QuickMove }
+        else if kk == 3u8 {
+            let .Some(bs) = br_u8(raw, mut pos) else { return .None }
+            if bs > 8u8 { return .None }
+            ClickKind.HotbarSwap { bar_slot: bs }
+        } else if kk == 4u8 {
+            let .Some(fs) = br_u8(raw, mut pos) else { return .None }
+            if fs > 1u8 { return .None }
+            ClickKind.Drop { full_stack: fs == 1u8 }
+        } else if kk == 5u8 { ClickKind.Clone }
+        else if kk == 6u8 { ClickKind.PickupAllMatching }
+        else { return .None }
+        C2sPacket.SlotClick { screen_rev: rev, target: target, kind: kind }
+    } else if tag == C2S_QUICK_CRAFT {
+        let .Some(rev) = br_u32(raw, mut pos) else { return .None }
+        let .Some(mode) = br_u8(raw, mut pos) else { return .None }
+        if mode < 1u8 || mode > 3u8 { return .None }
+        let .Some(nb) = br_u8(raw, mut pos) else { return .None }
+        let n: u64 = nb.to_u64()
+        if n == 0u64 || n > 40u64 { return .None }
+        let ts: Vec<u16> = Vec.with_capacity<u16>(n)
+        for _i in 0u64..n {
+            let .Some(t) = br_u16(raw, mut pos) else { return .None }
+            if t >= 36u16 && (t < 100u16 || t >= 104u16) { return .None }
+            ts.push(t)
+        }
+        C2sPacket.QuickCraft { screen_rev: rev, drag_mode: mode, targets: move ts }
+    } else if tag == C2S_COSMETIC_TOGGLE {
+        let .Some(rev) = br_u32(raw, mut pos) else { return .None }
+        let .Some(sh) = br_u64(raw, mut pos) else { return .None }
+        let .Some(idx) = br_u32(raw, mut pos) else { return .None }
+        if sh == 0u64 || idx >= MAX_SLOTS_PER_TYPE { return .None }
+        C2sPacket.CosmeticToggle { screen_rev: rev, slot_hash: sh, index: idx }
+    } else if tag == C2S_SYNC_OPTIONS {
+        let .Some(opts) = br_options(raw, mut pos) else { return .None }
+        C2sPacket.SyncOptions { options: move opts }
+    } else if tag == C2S_NUKE {
+        C2sPacket.NukeAccessories
+    } else if tag == C2S_REQUEST_SYNC {
+        C2sPacket.RequestSync
+    } else {
+        return .None
+    }
+    if pos != raw.len() { return .None }
+    .Some(move pkt)
+}
+
+/// Encodes an `S2cPacket` into wire bytes.
+pub fn encode_s2c(pkt: S2cPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    match pkt {
+        .SyncHolder { entity_id, is_self, holder } => {
+            put_hdr(mut b, S2C_SYNC_HOLDER)
+            b.push_u32_le(entity_id)
+            b.push_byte(if is_self { 1u8 } else { 0u8 })
+            let empty_mcp: [SavedMcp1Entry; 0] = []
+            let hp: Vec<u8> = encode_holder_payload(holder, true, empty_mcp)
+            b.push_u32_le(hp.len().to_u32())
+            b.push_bytes(hp.view_of())
+        },
+        .SyncSlotDelta { entity_id, slot_hash, index, item, cosmetic, visible, rev } => {
+            put_hdr(mut b, S2C_SYNC_SLOT_DELTA)
+            b.push_u32_le(entity_id)
+            b.push_u64_le(slot_hash)
+            b.push_u32_le(index)
+            bw_put_stack(mut b, item)
+            bw_put_stack(mut b, cosmetic)
+            b.push_byte(if visible { 1u8 } else { 0u8 })
+            b.push_u64_le(rev)
+        },
+        .SyncOptions { options } => {
+            put_hdr(mut b, S2C_SYNC_OPTIONS)
+            bw_put_options(mut b, options)
+        },
+        .SyncOverrides { content } => {
+            put_hdr(mut b, S2C_SYNC_OVERRIDES)
+            let bits: u8 = 0u8
+            if content.allow_glider_equip { bits = bits | 1u8 }
+            if content.allow_totem_equip { bits = bits | 2u8 }
+            if content.allow_banner_equip { bits = bits | 4u8 }
+            if content.keep_accessory_inventory { bits = bits | 8u8 }
+            b.push_byte(bits)
+            bw_put_str(mut b, join_csv(content.valid_glider_slots.view_of()))
+            bw_put_str(mut b, join_csv(content.valid_totem_slots.view_of()))
+            bw_put_str(mut b, join_csv(content.valid_banner_slots.view_of()))
+        },
+        .SyncSession { open, screen_rev, target_uuid, target_entity_bits, target_type_hash, is_self, carried, craft, craft_out } => {
+            put_hdr(mut b, S2C_SYNC_SESSION)
+            let flags: u8 = (if open { 1u8 } else { 0u8 }) | (if is_self { 2u8 } else { 0u8 })
+            b.push_byte(flags)
+            b.push_u32_le(screen_rev)
+            b.push_u64_le(target_uuid.hi)
+            b.push_u64_le(target_uuid.lo)
+            b.push_u64_le(target_entity_bits)
+            b.push_u64_le(target_type_hash)
+            bw_put_stack(mut b, carried)
+            for i in 0u64..CRAFT_GRID_SLOTS { bw_put_stack(mut b, craft[i]) }
+            bw_put_stack(mut b, craft_out)
+        },
+        .AccessoryBreak { entity_id, slot_hash, index, item_hash } => {
+            put_hdr(mut b, S2C_ACCESSORY_BREAK)
+            b.push_u32_le(entity_id)
+            b.push_u64_le(slot_hash)
+            b.push_u32_le(index)
+            b.push_u64_le(item_hash)
+        },
+        .InvalidateCache { entity_id } => {
+            put_hdr(mut b, S2C_INVALIDATE_CACHE)
+            b.push_u32_le(entity_id)
+        },
+        .Feedback { is_error, text } => {
+            put_hdr(mut b, S2C_FEEDBACK)
+            b.push_byte(if is_error { 1u8 } else { 0u8 })
+            let raw_t: [u8] = text
+            let n: u64 = if raw_t.len() > 256u64 { 256u64 } else { raw_t.len() }
+            b.push_u16_le(n.to_u16())
+            if n > 0u64 { b.push_bytes(raw_t[0u64..n]) }
+        },
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes an `S2cPacket`, failing closed on malformed or oversized input.
+pub fn decode_s2c(raw: [u8]) -> Option<S2cPacket> {
+    if raw.len() < 4u64 || raw.len() > MAX_S2C_BYTES { return .None }
+    let pos: u64 = 0u64
+    let .Some(tag) = read_hdr(raw, mut pos) else { return .None }
+    let pkt: S2cPacket = if tag == S2C_SYNC_HOLDER {
+        let .Some(eid) = br_u32(raw, mut pos) else { return .None }
+        let .Some(sb) = br_u8(raw, mut pos) else { return .None }
+        if sb > 1u8 { return .None }
+        let .Some(hlen_u32) = br_u32(raw, mut pos) else { return .None }
+        let hlen: u64 = hlen_u32.to_u64()
+        if pos + hlen != raw.len() { return .None }
+        let .Some((holder, _mcp)) = decode_holder_payload(raw[pos..(pos + hlen)], false) else { return .None }
+        pos += hlen
+        S2cPacket.SyncHolder { entity_id: eid, is_self: sb == 1u8, holder: move holder }
+    } else if tag == S2C_SYNC_SLOT_DELTA {
+        let .Some(eid) = br_u32(raw, mut pos) else { return .None }
+        let .Some(sh) = br_u64(raw, mut pos) else { return .None }
+        let .Some(idx) = br_u32(raw, mut pos) else { return .None }
+        let .Some(it) = br_stack(raw, mut pos) else { return .None }
+        let .Some(cs) = br_stack(raw, mut pos) else { return .None }
+        let .Some(vb) = br_u8(raw, mut pos) else { return .None }
+        let .Some(rev) = br_u64(raw, mut pos) else { return .None }
+        if vb > 1u8 || idx >= MAX_SLOTS_PER_TYPE { return .None }
+        S2cPacket.SyncSlotDelta { entity_id: eid, slot_hash: sh, index: idx, item: it, cosmetic: cs, visible: vb == 1u8, rev: rev }
+    } else if tag == S2C_SYNC_OPTIONS {
+        let .Some(opts) = br_options(raw, mut pos) else { return .None }
+        S2cPacket.SyncOptions { options: move opts }
+    } else if tag == S2C_SYNC_OVERRIDES {
+        let .Some(bits) = br_u8(raw, mut pos) else { return .None }
+        if (bits & 0xF0u8) != 0u8 { return .None }
+        let .Some(gs) = br_str(raw, mut pos, 512u64) else { return .None }
+        let .Some(ts) = br_str(raw, mut pos, 512u64) else { return .None }
+        let .Some(bs) = br_str(raw, mut pos, 512u64) else { return .None }
+        S2cPacket.SyncOverrides {
+            content: ContentOptions {
+                valid_glider_slots: split_csv(gs, 32u64)
+                allow_glider_equip: (bits & 1u8) != 0u8
+                valid_totem_slots: split_csv(ts, 32u64)
+                allow_totem_equip: (bits & 2u8) != 0u8
+                valid_banner_slots: split_csv(bs, 32u64)
+                allow_banner_equip: (bits & 4u8) != 0u8
+                keep_accessory_inventory: (bits & 8u8) != 0u8
+            }
+        }
+    } else if tag == S2C_SYNC_SESSION {
+        let .Some(flags) = br_u8(raw, mut pos) else { return .None }
+        if (flags & 0xFCu8) != 0u8 { return .None }
+        let .Some(rev) = br_u32(raw, mut pos) else { return .None }
+        let .Some(uhi) = br_u64(raw, mut pos) else { return .None }
+        let .Some(ulo) = br_u64(raw, mut pos) else { return .None }
+        let .Some(teb) = br_u64(raw, mut pos) else { return .None }
+        let .Some(tth) = br_u64(raw, mut pos) else { return .None }
+        let .Some(car) = br_stack(raw, mut pos) else { return .None }
+        let craft: [AccessoryStack; 4] = [stack_empty(); 4]
+        for i in 0u64..CRAFT_GRID_SLOTS {
+            let .Some(cs) = br_stack(raw, mut pos) else { return .None }
+            craft[i] = cs
+        }
+        let .Some(cout) = br_stack(raw, mut pos) else { return .None }
+        S2cPacket.SyncSession {
+            open: (flags & 1u8) != 0u8
+            screen_rev: rev
+            target_uuid: Uuid128 { hi: uhi, lo: ulo }
+            target_entity_bits: teb
+            target_type_hash: tth
+            is_self: (flags & 2u8) != 0u8
+            carried: car
+            craft: craft
+            craft_out: cout
+        }
+    } else if tag == S2C_ACCESSORY_BREAK {
+        let .Some(eid) = br_u32(raw, mut pos) else { return .None }
+        let .Some(sh) = br_u64(raw, mut pos) else { return .None }
+        let .Some(idx) = br_u32(raw, mut pos) else { return .None }
+        let .Some(ih) = br_u64(raw, mut pos) else { return .None }
+        S2cPacket.AccessoryBreak { entity_id: eid, slot_hash: sh, index: idx, item_hash: ih }
+    } else if tag == S2C_INVALIDATE_CACHE {
+        let .Some(eid) = br_u32(raw, mut pos) else { return .None }
+        S2cPacket.InvalidateCache { entity_id: eid }
+    } else if tag == S2C_FEEDBACK {
+        let .Some(eb) = br_u8(raw, mut pos) else { return .None }
+        if eb > 1u8 { return .None }
+        let .Some(txt) = br_str(raw, mut pos, 256u64) else { return .None }
+        S2cPacket.Feedback { is_error: eb == 1u8, text: move txt }
+    } else {
+        return .None
+    }
+    if pos != raw.len() { return .None }
+    .Some(move pkt)
+}
+
+@derive(Copy, Eq)
+priv struct RateEntry {
+    pub player_id: u32
+    pub window_start: u64
+    pub count: u32
+}
+
+/// Bounded per-player C2S packet rate limiter.
+pub struct RateLimiter {
+    priv entries: Vec<RateEntry>
+}
+
+/// Creates an empty `RateLimiter`.
+pub fn rate_limiter_new() -> RateLimiter {
+    RateLimiter { entries: [] }
+}
+
+/// Clears all tracked rate-limit buckets.
+pub fn rate_limiter_clear(mut rl: RateLimiter) {
+    rl.entries.clear()
+}
+
+/// Removes the bucket for `player_id` on disconnect.
+pub fn rate_limiter_remove(mut rl: RateLimiter, player_id: u32) {
+    let i: u64 = 0u64
+    while i < rl.entries.len() {
+        if rl.entries[i].player_id == player_id {
+            let last: u64 = rl.entries.len() - 1u64
+            if i != last { rl.entries[i] = rl.entries[last] }
+            let _ = try rl.entries.pop()
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Returns `true` when `player_id` is within `RATE_LIMIT_MAX_PER_SEC` at `now_tick`.
+pub fn rate_limiter_allow(mut rl: RateLimiter, player_id: u32, now_tick: u64) -> bool {
+    if player_id == 0u32 { return false }
+    let i: u64 = 0u64
+    while i < rl.entries.len() {
+        if rl.entries[i].player_id == player_id {
+            if now_tick < rl.entries[i].window_start
+                || now_tick - rl.entries[i].window_start >= RATE_LIMIT_WINDOW_TICKS
+            {
+                rl.entries[i].window_start = now_tick
+                rl.entries[i].count = 1u32
+                return true
+            }
+            if rl.entries[i].count >= RATE_LIMIT_MAX_PER_SEC {
+                return false
+            }
+            rl.entries[i].count += 1u32
+            return true
+        }
+        i += 1u64
+    }
+    if rl.entries.len() >= 512u64 {
+        // Evict oldest bucket.
+        rl.entries[0u64] = RateEntry { player_id: player_id, window_start: now_tick, count: 1u32 }
+        return true
+    }
+    rl.entries.push(RateEntry { player_id: player_id, window_start: now_tick, count: 1u32 })
+    true
+}

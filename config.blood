@@ -1,0 +1,518 @@
+namespace accessories
+
+// Complete configuration model mirroring upstream `AccessoriesConfigModel`
+// (`contentOptions`, `clientOptions`, `screenOptions`, `hoveredOptions`,
+// `unHoveredOptions`, `modifiers`), persisted via `marrow.Save.cfg_get/set`
+// under `accessories.*` (never storing transient screen-open state).
+
+/// Offset entry for injecting the 8x8 Accessories toggle button onto a vanilla container screen.
+pub struct MenuButtonInjection {
+    /// Menu identifier (e.g. `"minecraft:player_inventory"`).
+    pub menu_type: str
+    /// Horizontal offset from `leftPos` in logical GUI pixels.
+    pub x_offset: i32
+    /// Vertical offset from `topPos` in logical GUI pixels.
+    pub y_offset: i32
+}
+
+/// Entry disabling default 3D rendering for one slot type (`RenderSlotTarget`).
+pub struct RenderSlotTarget {
+    /// Target slot name.
+    pub slot_type: str
+    /// Whether to disable items, blocks, or all.
+    pub target_type: TargetType
+}
+
+/// Static slot-amount offset applied during `SlotRegistry` build (`SlotAmountModifier`).
+pub struct SlotAmountModifier {
+    /// Target slot name.
+    pub slot_type: str
+    /// Signed offset added to the slot's base amount.
+    pub amount: i32
+}
+
+/// Server-synced content options (`AccessoriesConfigModel.ContentFocusedOptions`).
+pub struct ContentOptions {
+    /// Slots accepting `DataComponents.GLIDER` items when `allow_glider_equip` is true.
+    pub valid_glider_slots: Vec<str>
+    /// Allow equipping gliders (e.g. elytra) in accessory slots (default `false`).
+    pub allow_glider_equip: bool
+    /// Slots accepting `DataComponents.DEATH_PROTECTION` items when `allow_totem_equip` is true.
+    pub valid_totem_slots: Vec<str>
+    /// Allow equipping totems in accessory slots (default `false`).
+    pub allow_totem_equip: bool
+    /// Slots accepting banner items when `allow_banner_equip` is true.
+    pub valid_banner_slots: Vec<str>
+    /// Allow equipping banners in accessory slots (default `true`).
+    pub allow_banner_equip: bool
+    /// Server-side fallback for `gamerule.accessories.keepAccessoryInventory` (default `false`).
+    pub keep_accessory_inventory: bool
+}
+
+/// General client options (`AccessoriesConfigModel.GeneralClientOptions`).
+pub struct ClientOptions {
+    /// Right-click quick-equip crouch requirement (default `MustNotCrouch`).
+    pub equip_control: PlayerEquipControl
+    /// Force empty renderers to fall back to the default renderer (default `false`).
+    pub force_null_render_replacement: bool
+    /// Suppress the one-time notice when opening an empty Accessories screen (default `false`).
+    pub disable_empty_slot_screen_error: bool
+    /// Render cosmetic accessory/armor overrides on entities (default `true`).
+    pub show_cosmetic_accessories: bool
+    /// Slots whose default 3D renderer is disabled.
+    pub disabled_default_renders: Vec<RenderSlotTarget>
+}
+
+/// Hovered-accessory preview effects (`AccessoriesConfigModel.HoveredOptions`).
+@derive(Copy, Eq)
+pub struct HoveredOptions {
+    /// Brighten the hovered accessory on the preview (default `true`).
+    pub brighten_hovered: bool
+    /// Pulse brightness on the hovered accessory (default `true`).
+    pub cycle_brightness: bool
+    /// Draw a connector line from the hovered slot to the entity preview (default `false`).
+    pub line: bool
+    /// Draw the upstream `clickbait.png` overlay on the hovered preview anchor (default `false`).
+    pub clickbait: bool
+}
+
+/// Unhovered-accessory preview effects (`AccessoriesConfigModel.UnHoveredOptions`).
+@derive(Copy)
+pub struct UnHoveredOptions {
+    /// Render non-hovered accessories while hovering one (default `true`).
+    pub render_unhovered: bool
+    /// Darken non-hovered accessories while hovering one (default `true`).
+    pub darken_unhovered: bool
+    /// Brightness multiplier `[0.0, 1.0]` for darkened accessories (default `0.5`).
+    pub darkened_brightness: f32
+    /// Opacity multiplier `[0.0, 1.0]` for darkened accessories (default `1.0`).
+    pub darkened_opacity: f32
+}
+
+/// Screen layout and injected-button options (`AccessoriesConfigModel.ScreenOptions`).
+pub struct ScreenOptions {
+    /// Open vanilla creative inventory instead of Accessories on keybind in Creative (default `false`).
+    pub prioritize_creative_screen: bool
+    /// Injected button offsets keyed by menu type.
+    pub menu_button_injections: Vec<MenuButtonInjection>
+    /// Whether the open-screen keybind ignores ridden/other targets (default `false`).
+    pub keybind_ignores_other_targets: bool
+    /// Close screen directly instead of returning to the previous inventory screen (default `false`).
+    pub back_button_closes_screen: bool
+    /// Show unused accessory slots by default (default `false`).
+    pub show_unused_slots: bool
+    /// Allow mouse-wheel scrolling of the accessory slot panel (default `true`).
+    pub allow_slot_scrolling: bool
+    /// Use dark-slate `kit_vanilla` theme (default `false` = classic light stone).
+    pub is_dark_mode: bool
+    /// Show `"Equipped in: <slot>"` line in equipped item tooltips (default `true`).
+    pub show_equipped_stack_slot_type: bool
+    /// Make the 3D entity preview follow the mouse cursor instead of manual drag (default `false`).
+    pub entity_looks_at_mouse_cursor: bool
+    /// Always show the 2x2 crafting grid and hide its toggle button (default `false`).
+    pub always_show_crafting_grid: bool
+    /// Equip/unequip validation reasoning tooltip verbosity (default `Basic`).
+    pub equip_check_tooltip_type: TooltipInfoType
+    /// Darken incompatible slots while carrying a stack (default `true`).
+    pub show_slot_darkening_effect: bool
+    /// Hovered preview options.
+    pub hovered: HoveredOptions
+    /// Unhovered preview options.
+    pub unhovered: UnHoveredOptions
+}
+
+/// Full Accessories configuration (`AccessoriesConfigModel`).
+pub struct Config {
+    /// Content-focused options (server-authoritative, synced to clients).
+    pub content: ContentOptions
+    /// General client options.
+    pub client: ClientOptions
+    /// Screen and button-injection options.
+    pub screen: ScreenOptions
+    /// Static slot-amount offset modifiers.
+    pub modifiers: Vec<SlotAmountModifier>
+}
+
+/// Returns upstream-exact default `ContentOptions`.
+pub fn content_options_default() -> ContentOptions {
+    ContentOptions {
+        valid_glider_slots: [SLOT_CAPE.clone(), SLOT_BACK.clone()]
+        allow_glider_equip: false
+        valid_totem_slots: [SLOT_CHARM.clone()]
+        allow_totem_equip: false
+        valid_banner_slots: [SLOT_CAPE.clone(), SLOT_HAT.clone()]
+        allow_banner_equip: true
+        keep_accessory_inventory: false
+    }
+}
+
+/// Clones `ContentOptions`.
+pub fn content_options_clone(c: ContentOptions) -> ContentOptions {
+    ContentOptions {
+        valid_glider_slots: clone_str_vec(c.valid_glider_slots.view_of())
+        allow_glider_equip: c.allow_glider_equip
+        valid_totem_slots: clone_str_vec(c.valid_totem_slots.view_of())
+        allow_totem_equip: c.allow_totem_equip
+        valid_banner_slots: clone_str_vec(c.valid_banner_slots.view_of())
+        allow_banner_equip: c.allow_banner_equip
+        keep_accessory_inventory: c.keep_accessory_inventory
+    }
+}
+
+/// Returns upstream-exact default `MenuButtonInjection` entries.
+pub fn default_button_injections() -> Vec<MenuButtonInjection> {
+    [
+        MenuButtonInjection { menu_type: "minecraft:creative_player_inventory", x_offset: 96i32, y_offset: 6i32 },
+        MenuButtonInjection { menu_type: "minecraft:player_inventory", x_offset: 66i32, y_offset: 8i32 },
+        MenuButtonInjection { menu_type: "minecraft:horse_inventory", x_offset: 69i32, y_offset: 18i32 },
+    ]
+}
+
+/// Returns upstream-exact default `Config`.
+pub fn config_default() -> Config {
+    Config {
+        content: content_options_default()
+        client: ClientOptions {
+            equip_control: .MustNotCrouch
+            force_null_render_replacement: false
+            disable_empty_slot_screen_error: false
+            show_cosmetic_accessories: true
+            disabled_default_renders: []
+        }
+        screen: ScreenOptions {
+            prioritize_creative_screen: false
+            menu_button_injections: default_button_injections()
+            keybind_ignores_other_targets: false
+            back_button_closes_screen: false
+            show_unused_slots: false
+            allow_slot_scrolling: true
+            is_dark_mode: false
+            show_equipped_stack_slot_type: true
+            entity_looks_at_mouse_cursor: false
+            always_show_crafting_grid: false
+            equip_check_tooltip_type: .Basic
+            show_slot_darkening_effect: true
+            hovered: HoveredOptions {
+                brighten_hovered: true
+                cycle_brightness: true
+                line: false
+                clickbait: false
+            }
+            unhovered: UnHoveredOptions {
+                render_unhovered: true
+                darken_unhovered: true
+                darkened_brightness: 0.5f32
+                darkened_opacity: 1.0f32
+            }
+        }
+        modifiers: []
+    }
+}
+
+/// Clones `Config`.
+pub fn config_clone(cfg: Config) -> Config {
+    let ddr: Vec<RenderSlotTarget> = Vec.with_capacity<RenderSlotTarget>(cfg.client.disabled_default_renders.len())
+    for i in 0u64..cfg.client.disabled_default_renders.len() {
+        ddr.push(RenderSlotTarget {
+            slot_type: cfg.client.disabled_default_renders[i].slot_type.clone()
+            target_type: cfg.client.disabled_default_renders[i].target_type
+        })
+    }
+    let inj: Vec<MenuButtonInjection> = Vec.with_capacity<MenuButtonInjection>(cfg.screen.menu_button_injections.len())
+    for i in 0u64..cfg.screen.menu_button_injections.len() {
+        inj.push(MenuButtonInjection {
+            menu_type: cfg.screen.menu_button_injections[i].menu_type.clone()
+            x_offset: cfg.screen.menu_button_injections[i].x_offset
+            y_offset: cfg.screen.menu_button_injections[i].y_offset
+        })
+    }
+    let mods: Vec<SlotAmountModifier> = Vec.with_capacity<SlotAmountModifier>(cfg.modifiers.len())
+    for i in 0u64..cfg.modifiers.len() {
+        mods.push(SlotAmountModifier {
+            slot_type: cfg.modifiers[i].slot_type.clone()
+            amount: cfg.modifiers[i].amount
+        })
+    }
+    Config {
+        content: content_options_clone(cfg.content)
+        client: ClientOptions {
+            equip_control: cfg.client.equip_control
+            force_null_render_replacement: cfg.client.force_null_render_replacement
+            disable_empty_slot_screen_error: cfg.client.disable_empty_slot_screen_error
+            show_cosmetic_accessories: cfg.client.show_cosmetic_accessories
+            disabled_default_renders: move ddr
+        }
+        screen: ScreenOptions {
+            prioritize_creative_screen: cfg.screen.prioritize_creative_screen
+            menu_button_injections: move inj
+            keybind_ignores_other_targets: cfg.screen.keybind_ignores_other_targets
+            back_button_closes_screen: cfg.screen.back_button_closes_screen
+            show_unused_slots: cfg.screen.show_unused_slots
+            allow_slot_scrolling: cfg.screen.allow_slot_scrolling
+            is_dark_mode: cfg.screen.is_dark_mode
+            show_equipped_stack_slot_type: cfg.screen.show_equipped_stack_slot_type
+            entity_looks_at_mouse_cursor: cfg.screen.entity_looks_at_mouse_cursor
+            always_show_crafting_grid: cfg.screen.always_show_crafting_grid
+            equip_check_tooltip_type: cfg.screen.equip_check_tooltip_type
+            show_slot_darkening_effect: cfg.screen.show_slot_darkening_effect
+            hovered: cfg.screen.hovered
+            unhovered: cfg.screen.unhovered
+        }
+        modifiers: move mods
+    }
+}
+
+/// Finds the configured `(x_offset, y_offset)` for `menu_type`, or `.None` if removed.
+@budget(max_heap_allocs: 0)
+pub fn config_button_offset(cfg: Config, menu_type: str) -> Option<(i32, i32)> {
+    let i: u64 = 0u64
+    while i < cfg.screen.menu_button_injections.len() {
+        if cfg.screen.menu_button_injections[i].menu_type == menu_type {
+            return .Some((
+                cfg.screen.menu_button_injections[i].x_offset,
+                cfg.screen.menu_button_injections[i].y_offset,
+            ))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Sets or inserts the button offset for `menu_type` (clamped to `-256..=512`).
+pub fn config_set_button_offset(mut cfg: Config, menu_type: str, x: i32, y: i32) {
+    let cx: i32 = clamp_i32(x, -256i32, 512i32)
+    let cy: i32 = clamp_i32(y, -256i32, 512i32)
+    let i: u64 = 0u64
+    while i < cfg.screen.menu_button_injections.len() {
+        if cfg.screen.menu_button_injections[i].menu_type == menu_type {
+            cfg.screen.menu_button_injections[i].x_offset = cx
+            cfg.screen.menu_button_injections[i].y_offset = cy
+            return
+        }
+        i += 1u64
+    }
+    if cfg.screen.menu_button_injections.len() < 32u64 {
+        cfg.screen.menu_button_injections.push(MenuButtonInjection {
+            menu_type: menu_type.clone()
+            x_offset: cx
+            y_offset: cy
+        })
+    }
+}
+
+/// Clamps an `i32` to `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Clamps an `f32` to `[0.0, 1.0]`, replacing non-finite values with `fallback`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_f32_01(v: f32, fallback: f32) -> f32 {
+    if !std.f32.is_finite(v) { fallback }
+    else if v < 0.0f32 { 0.0f32 }
+    else if v > 1.0f32 { 1.0f32 }
+    else { v }
+}
+
+/// Formats a boolean as `"true"` or `"false"`.
+@budget(max_heap_allocs: 0)
+priv fn bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn cfg_i32(key: str, fallback: i32, lo: i32, hi: i32) -> i32 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    if raw.is_empty() { return fallback }
+    let parsed: Option<i64> = try std.num.parse_i64(raw.trim())
+    match parsed {
+        .Some(value) => {
+            if value < lo.to_i64() { lo }
+            else if value > hi.to_i64() { hi }
+            else { value.to_i32() }
+        },
+        .None => fallback,
+    }
+}
+
+/// Encodes `modifiers` as `"slot=amt,slot2=amt2"`.
+pub fn encode_slot_modifiers(mods: [SlotAmountModifier]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..mods.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str(mods[i].slot_type)
+        b.push_byte('=')
+        b.push_i64(mods[i].amount.to_i64())
+    }
+    match (try b.to_str()) {
+        .Ok { value } => move value,
+        .Err { error: _ } => "",
+    }
+}
+
+/// Parses `"slot=amt,slot2=amt2"` into bounded `SlotAmountModifier` entries.
+pub fn parse_slot_modifiers(raw: str) -> Vec<SlotAmountModifier> {
+    let out: Vec<SlotAmountModifier> = []
+    let items: Vec<str> = split_csv(raw, 64u64)
+    for i in 0u64..items.len() {
+        let kv: Vec<str> = items[i].split("=")
+        if kv.len() == 2u64 {
+            let name: str = kv[0u64].trim()
+            if is_valid_id_str(name, 64u64) {
+                let parsed: Option<i64> = try std.num.parse_i64(kv[1u64].trim())
+                if parsed is .Some(value) {
+                    let clamped: i32 = if value < -64i64 { -64i32 } else if value > 64i64 { 64i32 } else { value.to_i32() }
+                    out.push(SlotAmountModifier { slot_type: move name, amount: clamped })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Encodes `disabled_default_renders` as `"slot=TYPE,..."`.
+pub fn encode_disabled_renders(xs: [RenderSlotTarget]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str(xs[i].slot_type)
+        b.push_byte('=')
+        b.push_str(target_type_name(xs[i].target_type))
+    }
+    match (try b.to_str()) {
+        .Ok { value } => move value,
+        .Err { error: _ } => "",
+    }
+}
+
+/// Parses `"slot=TYPE,..."` into bounded `RenderSlotTarget` entries.
+pub fn parse_disabled_renders(raw: str) -> Vec<RenderSlotTarget> {
+    let out: Vec<RenderSlotTarget> = []
+    let items: Vec<str> = split_csv(raw, 64u64)
+    for i in 0u64..items.len() {
+        let kv: Vec<str> = items[i].split("=")
+        if kv.len() == 2u64 {
+            let name: str = kv[0u64].trim()
+            if is_valid_id_str(name, 64u64) {
+                out.push(RenderSlotTarget {
+                    slot_type: move name
+                    target_type: target_type_parse(kv[1u64].trim())
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Loads `Config` from `marrow.Save` (`config/accessories.bcfg`), falling back to upstream defaults.
+pub fn config_load() -> Config needs { marrow.Save } {
+    let cfg: Config = config_default()
+    cfg.content.allow_glider_equip = marrow.cfg_bool("accessories.content.allow_glider_equip", false)
+    cfg.content.allow_totem_equip = marrow.cfg_bool("accessories.content.allow_totem_equip", false)
+    cfg.content.allow_banner_equip = marrow.cfg_bool("accessories.content.allow_banner_equip", true)
+    cfg.content.keep_accessory_inventory = marrow.cfg_bool("accessories.content.keep_accessory_inventory", false)
+    let gs: str = marrow.Save.cfg_get("accessories.content.valid_glider_slots", "cape,back")
+    cfg.content.valid_glider_slots = split_csv(gs, 32u64)
+    let ts: str = marrow.Save.cfg_get("accessories.content.valid_totem_slots", "charm")
+    cfg.content.valid_totem_slots = split_csv(ts, 32u64)
+    let bs: str = marrow.Save.cfg_get("accessories.content.valid_banner_slots", "cape,hat")
+    cfg.content.valid_banner_slots = split_csv(bs, 32u64)
+
+    let ec: str = marrow.Save.cfg_get("accessories.client.equip_control", "MUST_NOT_CROUCH")
+    cfg.client.equip_control = equip_control_parse(ec)
+    cfg.client.force_null_render_replacement = marrow.cfg_bool("accessories.client.force_null_render_replacement", false)
+    cfg.client.disable_empty_slot_screen_error = marrow.cfg_bool("accessories.client.disable_empty_slot_screen_error", false)
+    cfg.client.show_cosmetic_accessories = marrow.cfg_bool("accessories.client.show_cosmetic_accessories", true)
+    let ddr: str = marrow.Save.cfg_get("accessories.client.disabled_default_renders", "")
+    cfg.client.disabled_default_renders = parse_disabled_renders(ddr)
+
+    cfg.screen.prioritize_creative_screen = marrow.cfg_bool("accessories.screen.prioritize_creative_screen", false)
+    let px: i32 = cfg_i32("accessories.screen.btn_player_x", 66i32, -256i32, 512i32)
+    let py: i32 = cfg_i32("accessories.screen.btn_player_y", 8i32, -256i32, 512i32)
+    let cx: i32 = cfg_i32("accessories.screen.btn_creative_x", 96i32, -256i32, 512i32)
+    let cy: i32 = cfg_i32("accessories.screen.btn_creative_y", 6i32, -256i32, 512i32)
+    let hx: i32 = cfg_i32("accessories.screen.btn_horse_x", 69i32, -256i32, 512i32)
+    let hy: i32 = cfg_i32("accessories.screen.btn_horse_y", 18i32, -256i32, 512i32)
+    config_set_button_offset(mut cfg, "minecraft:player_inventory", px, py)
+    config_set_button_offset(mut cfg, "minecraft:creative_player_inventory", cx, cy)
+    config_set_button_offset(mut cfg, "minecraft:horse_inventory", hx, hy)
+
+    cfg.screen.keybind_ignores_other_targets = marrow.cfg_bool("accessories.screen.keybind_ignores_other_targets", false)
+    cfg.screen.back_button_closes_screen = marrow.cfg_bool("accessories.screen.back_button_closes_screen", false)
+    cfg.screen.show_unused_slots = marrow.cfg_bool("accessories.screen.show_unused_slots", false)
+    cfg.screen.allow_slot_scrolling = marrow.cfg_bool("accessories.screen.allow_slot_scrolling", true)
+    cfg.screen.is_dark_mode = marrow.cfg_bool("accessories.screen.is_dark_mode", false)
+    cfg.screen.show_equipped_stack_slot_type = marrow.cfg_bool("accessories.screen.show_equipped_stack_slot_type", true)
+    cfg.screen.entity_looks_at_mouse_cursor = marrow.cfg_bool("accessories.screen.entity_looks_at_mouse_cursor", false)
+    cfg.screen.always_show_crafting_grid = marrow.cfg_bool("accessories.screen.always_show_crafting_grid", false)
+    let tt: str = marrow.Save.cfg_get("accessories.screen.equip_check_tooltip_type", "BASIC")
+    cfg.screen.equip_check_tooltip_type = tooltip_info_parse(tt)
+    cfg.screen.show_slot_darkening_effect = marrow.cfg_bool("accessories.screen.show_slot_darkening_effect", true)
+
+    cfg.screen.hovered.brighten_hovered = marrow.cfg_bool("accessories.screen.hovered.brighten_hovered", true)
+    cfg.screen.hovered.cycle_brightness = marrow.cfg_bool("accessories.screen.hovered.cycle_brightness", true)
+    cfg.screen.hovered.line = marrow.cfg_bool("accessories.screen.hovered.line", false)
+    cfg.screen.hovered.clickbait = marrow.cfg_bool("accessories.screen.hovered.clickbait", false)
+
+    cfg.screen.unhovered.render_unhovered = marrow.cfg_bool("accessories.screen.unhovered.render_unhovered", true)
+    cfg.screen.unhovered.darken_unhovered = marrow.cfg_bool("accessories.screen.unhovered.darken_unhovered", true)
+    cfg.screen.unhovered.darkened_brightness = clamp_f32_01(marrow.cfg_f32("accessories.screen.unhovered.darkened_brightness", 0.5f32), 0.5f32)
+    cfg.screen.unhovered.darkened_opacity = clamp_f32_01(marrow.cfg_f32("accessories.screen.unhovered.darkened_opacity", 1.0f32), 1.0f32)
+
+    let ms: str = marrow.Save.cfg_get("accessories.modifiers", "")
+    cfg.modifiers = parse_slot_modifiers(ms)
+    cfg
+}
+
+/// Persists `cfg` to `marrow.Save` (`config/accessories.bcfg`).
+pub fn config_save(cfg: Config) needs { marrow.Save } {
+    marrow.Save.cfg_set("accessories.content.allow_glider_equip", bool_str(cfg.content.allow_glider_equip))
+    marrow.Save.cfg_set("accessories.content.allow_totem_equip", bool_str(cfg.content.allow_totem_equip))
+    marrow.Save.cfg_set("accessories.content.allow_banner_equip", bool_str(cfg.content.allow_banner_equip))
+    marrow.Save.cfg_set("accessories.content.keep_accessory_inventory", bool_str(cfg.content.keep_accessory_inventory))
+    marrow.Save.cfg_set("accessories.content.valid_glider_slots", join_csv(cfg.content.valid_glider_slots.view_of()))
+    marrow.Save.cfg_set("accessories.content.valid_totem_slots", join_csv(cfg.content.valid_totem_slots.view_of()))
+    marrow.Save.cfg_set("accessories.content.valid_banner_slots", join_csv(cfg.content.valid_banner_slots.view_of()))
+
+    marrow.Save.cfg_set("accessories.client.equip_control", equip_control_name(cfg.client.equip_control))
+    marrow.Save.cfg_set("accessories.client.force_null_render_replacement", bool_str(cfg.client.force_null_render_replacement))
+    marrow.Save.cfg_set("accessories.client.disable_empty_slot_screen_error", bool_str(cfg.client.disable_empty_slot_screen_error))
+    marrow.Save.cfg_set("accessories.client.show_cosmetic_accessories", bool_str(cfg.client.show_cosmetic_accessories))
+    marrow.Save.cfg_set("accessories.client.disabled_default_renders", encode_disabled_renders(cfg.client.disabled_default_renders.view_of()))
+
+    marrow.Save.cfg_set("accessories.screen.prioritize_creative_screen", bool_str(cfg.screen.prioritize_creative_screen))
+    let (px, py) = config_button_offset(cfg, "minecraft:player_inventory") ?? (66i32, 8i32)
+    let (cx, cy) = config_button_offset(cfg, "minecraft:creative_player_inventory") ?? (96i32, 6i32)
+    let (hx, hy) = config_button_offset(cfg, "minecraft:horse_inventory") ?? (69i32, 18i32)
+    marrow.Save.cfg_set("accessories.screen.btn_player_x", "$px")
+    marrow.Save.cfg_set("accessories.screen.btn_player_y", "$py")
+    marrow.Save.cfg_set("accessories.screen.btn_creative_x", "$cx")
+    marrow.Save.cfg_set("accessories.screen.btn_creative_y", "$cy")
+    marrow.Save.cfg_set("accessories.screen.btn_horse_x", "$hx")
+    marrow.Save.cfg_set("accessories.screen.btn_horse_y", "$hy")
+
+    marrow.Save.cfg_set("accessories.screen.keybind_ignores_other_targets", bool_str(cfg.screen.keybind_ignores_other_targets))
+    marrow.Save.cfg_set("accessories.screen.back_button_closes_screen", bool_str(cfg.screen.back_button_closes_screen))
+    marrow.Save.cfg_set("accessories.screen.show_unused_slots", bool_str(cfg.screen.show_unused_slots))
+    marrow.Save.cfg_set("accessories.screen.allow_slot_scrolling", bool_str(cfg.screen.allow_slot_scrolling))
+    marrow.Save.cfg_set("accessories.screen.is_dark_mode", bool_str(cfg.screen.is_dark_mode))
+    marrow.Save.cfg_set("accessories.screen.show_equipped_stack_slot_type", bool_str(cfg.screen.show_equipped_stack_slot_type))
+    marrow.Save.cfg_set("accessories.screen.entity_looks_at_mouse_cursor", bool_str(cfg.screen.entity_looks_at_mouse_cursor))
+    marrow.Save.cfg_set("accessories.screen.always_show_crafting_grid", bool_str(cfg.screen.always_show_crafting_grid))
+    marrow.Save.cfg_set("accessories.screen.equip_check_tooltip_type", tooltip_info_name(cfg.screen.equip_check_tooltip_type))
+    marrow.Save.cfg_set("accessories.screen.show_slot_darkening_effect", bool_str(cfg.screen.show_slot_darkening_effect))
+
+    marrow.Save.cfg_set("accessories.screen.hovered.brighten_hovered", bool_str(cfg.screen.hovered.brighten_hovered))
+    marrow.Save.cfg_set("accessories.screen.hovered.cycle_brightness", bool_str(cfg.screen.hovered.cycle_brightness))
+    marrow.Save.cfg_set("accessories.screen.hovered.line", bool_str(cfg.screen.hovered.line))
+    marrow.Save.cfg_set("accessories.screen.hovered.clickbait", bool_str(cfg.screen.hovered.clickbait))
+
+    marrow.Save.cfg_set("accessories.screen.unhovered.render_unhovered", bool_str(cfg.screen.unhovered.render_unhovered))
+    marrow.Save.cfg_set("accessories.screen.unhovered.darken_unhovered", bool_str(cfg.screen.unhovered.darken_unhovered))
+    let db: f32 = clamp_f32_01(cfg.screen.unhovered.darkened_brightness, 0.5f32)
+    let dop: f32 = clamp_f32_01(cfg.screen.unhovered.darkened_opacity, 1.0f32)
+    marrow.Save.cfg_set("accessories.screen.unhovered.darkened_brightness", "$db")
+    marrow.Save.cfg_set("accessories.screen.unhovered.darkened_opacity", "$dop")
+
+    marrow.Save.cfg_set("accessories.modifiers", encode_slot_modifiers(cfg.modifiers.view_of()))
+}

@@ -1,0 +1,271 @@
+namespace accessories
+
+// Native `kit_vanilla` 4-tab configuration screen covering every upstream
+// `AccessoriesConfigModel` option. Opened via `/accessories config` or the
+// `Config...` button inside `AccessoriesScreen`'s screen-options drawer.
+
+/// Session-only state for `ConfigScreen` (never persisted!).
+pub struct ConfigScreenState {
+    /// `true` while `CONFIG_SCREEN_ID` is open.
+    pub open: bool
+    /// Active tab index (`0` Content, `1` Client, `2` Screen, `3` Hover & Slots).
+    pub tab: u8
+    /// Working copy of `Config` edited before clicking `Save`.
+    pub draft: Config
+    /// Editable CSV text for `content.valid_glider_slots`.
+    pub glider_slots_txt: str
+    /// Editable CSV text for `content.valid_totem_slots`.
+    pub totem_slots_txt: str
+    /// Editable CSV text for `content.valid_banner_slots`.
+    pub banner_slots_txt: str
+    /// Editable CSV text for `client.disabled_default_renders`.
+    pub disabled_renders_txt: str
+    /// Editable CSV text for `modifiers` (`slot=offset,...`).
+    pub modifiers_txt: str
+    /// `true` when any text field was focused on the last frame (for two-step `Escape`).
+    pub any_text_focused: bool
+    /// `true` when `Save` was clicked.
+    pub want_save: bool
+    /// `true` when `Cancel` or second `Escape` was triggered.
+    pub want_cancel: bool
+}
+
+/// Returns a closed `ConfigScreenState`.
+pub fn config_screen_new() -> ConfigScreenState {
+    ConfigScreenState {
+        open: false
+        tab: 0u8
+        draft: config_default()
+        glider_slots_txt: "cape,back"
+        totem_slots_txt: "charm"
+        banner_slots_txt: "cape,hat"
+        disabled_renders_txt: ""
+        modifiers_txt: ""
+        any_text_focused: false
+        want_save: false
+        want_cancel: false
+    }
+}
+
+/// Loads `cfg` into `cs` for editing and marks it open.
+pub fn config_screen_begin(mut cs: ConfigScreenState, cfg: Config) {
+    cs.open = true
+    cs.tab = 0u8
+    cs.draft = config_clone(cfg)
+    cs.glider_slots_txt = join_csv(cfg.content.valid_glider_slots.view_of())
+    cs.totem_slots_txt = join_csv(cfg.content.valid_totem_slots.view_of())
+    cs.banner_slots_txt = join_csv(cfg.content.valid_banner_slots.view_of())
+    cs.disabled_renders_txt = encode_disabled_renders(cfg.client.disabled_default_renders.view_of())
+    cs.modifiers_txt = encode_slot_modifiers(cfg.modifiers.view_of())
+    cs.any_text_focused = false
+    cs.want_save = false
+    cs.want_cancel = false
+}
+
+/// Finalizes text fields into `cs.draft` and returns a cloned `Config`.
+pub fn config_screen_commit(mut cs: ConfigScreenState) -> Config {
+    cs.draft.content.valid_glider_slots = split_csv(cs.glider_slots_txt, 32u64)
+    cs.draft.content.valid_totem_slots = split_csv(cs.totem_slots_txt, 32u64)
+    cs.draft.content.valid_banner_slots = split_csv(cs.banner_slots_txt, 32u64)
+    cs.draft.client.disabled_default_renders = parse_disabled_renders(cs.disabled_renders_txt)
+    cs.draft.modifiers = parse_slot_modifiers(cs.modifiers_txt)
+    config_clone(cs.draft)
+}
+
+/// Renders the 4-tab native `ConfigScreen`.
+pub fn render_config_screen(mut cs: ConfigScreenState, labels: Labels) needs { marrow.Ui } {
+    let (vw, vh) = marrow.Ui.viewport()
+    if vw < 200.0f32 || vh < 160.0f32 { return }
+    let th: kit_vanilla.VanillaTheme = if cs.draft.screen.is_dark_mode {
+        kit_vanilla.VanillaTheme.dark()
+    } else {
+        kit_vanilla.VanillaTheme.light()
+    }
+
+    marrow.Ui.push_layer(.Bg)
+    ui_fill(marrow.rect(0.0f32, 0.0f32, vw, vh), 0x000000A0u32)
+    marrow.Ui.pop_layer()
+
+    let pw: f32 = if vw < 364.0f32 { std.f32.floor(vw - 16.0f32) } else { 344.0f32 }
+    let ph: f32 = if vh < 270.0f32 { std.f32.floor(vh - 20.0f32) } else { 250.0f32 }
+    let px: f32 = std.f32.floor((vw - pw) * 0.5f32)
+    let py: f32 = std.f32.floor((vh - ph) * 0.5f32)
+    let panel: marrow.Rect = marrow.rect(px, py, pw, ph)
+    marrow.Ui.r#region("accessories.config.panel", panel, true)
+    kit_vanilla.container_panel_sdk(th, "acc.cfg.panel", labels.config_title, panel)
+
+    // 4 fused stone tabs across the top of the recessed well.
+    let tab_labels: [str; 4] = [labels.tab_content.clone(), labels.tab_client.clone(), labels.tab_screen.clone(), labels.tab_hover.clone()]
+    let tab_w: f32 = std.f32.floor((pw - 16.0f32 - 6.0f32) / 4.0f32)
+    let tab_y: f32 = py + 18.0f32
+    for ti in 0u64..4u64 {
+        let tr: marrow.Rect = marrow.rect(px + 8.0f32 + ti.to_f32() * (tab_w + 2.0f32), tab_y, tab_w, 16.0f32)
+        if kit_vanilla.mc_tab_sdk(th, "acc.cfg.tab.$ti", tab_labels[ti], cs.tab == ti.to_u8(), tr) {
+            cs.tab = ti.to_u8()
+            marrow.Ui.set_scroll_offset("acc.cfg.scroll", 0.0f32)
+            marrow.Ui.set_focus(0u64)
+        }
+    }
+
+    let well_r: marrow.Rect = marrow.rect(px + 8.0f32, tab_y + 16.0f32, pw - 16.0f32, ph - 62.0f32)
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "acc.cfg.well", well_r)
+    let row_h: f32 = 20.0f32
+    let rows: u32 = if cs.tab == 0u8 { 7u32 }
+        else if cs.tab == 1u8 { 5u32 }
+        else if cs.tab == 2u8 { 17u32 }
+        else { 9u32 }
+    let content_h: f32 = rows.to_f32() * row_h + 6.0f32
+    let sy: f32 = marrow.Ui.scroll_offset("acc.cfg.scroll", inner, content_h, inner.h, 20.0f32)
+    let sb_r: marrow.Rect = marrow.rect(inner.x + inner.w - 8.0f32, inner.y + 1.0f32, 7.0f32, inner.h - 2.0f32)
+    let nsy: f32 = kit_vanilla.mc_scrollbar_sdk(th, "acc.cfg.sb", sb_r, inner.h, content_h, sy)
+    if nsy != sy { marrow.Ui.set_scroll_offset("acc.cfg.scroll", nsy) }
+
+    let clip_r: marrow.Rect = marrow.rect(inner.x + 2.0f32, inner.y + 2.0f32, inner.w - 12.0f32, inner.h - 4.0f32)
+    marrow.Ui.push_clip(clip_r)
+    let x: f32 = clip_r.x + 2.0f32
+    let w: f32 = clip_r.w - 4.0f32
+    let y: f32 = std.f32.floor(clip_r.y + 1.0f32 - nsy)
+    let focused: bool = false
+
+    if cs.tab == 0u8 {
+        cs.draft.content.allow_banner_equip = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.banner", "Allow Banner Equip", cs.draft.content.allow_banner_equip, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        let (bt, bf) = draw_labeled_edit(th, "acc.cfg.banner_slots", "Banner Slots:", cs.banner_slots_txt, "cape,hat", x, y, w)
+        cs.banner_slots_txt = move bt
+        focused = focused || bf
+        y += row_h
+        cs.draft.content.allow_glider_equip = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.glider", "Allow Glider (Elytra) Equip", cs.draft.content.allow_glider_equip, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        let (gt, gf) = draw_labeled_edit(th, "acc.cfg.glider_slots", "Glider Slots:", cs.glider_slots_txt, "cape,back", x, y, w)
+        cs.glider_slots_txt = move gt
+        focused = focused || gf
+        y += row_h
+        cs.draft.content.allow_totem_equip = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.totem", "Allow Totem Equip", cs.draft.content.allow_totem_equip, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        let (tt, tf) = draw_labeled_edit(th, "acc.cfg.totem_slots", "Totem Slots:", cs.totem_slots_txt, "charm", x, y, w)
+        cs.totem_slots_txt = move tt
+        focused = focused || tf
+        y += row_h
+        cs.draft.content.keep_accessory_inventory = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.keep", "Keep Accessory Inventory", cs.draft.content.keep_accessory_inventory, marrow.rect(x, y, w, 17.0f32))
+    } else if cs.tab == 1u8 {
+        let ec_opts: [str; 3] = ["Requires Crouch", "Without Crouch", "Disabled"]
+        let ec_sel: u32 = kit_vanilla.mc_cycle_button_sdk(th, "acc.cfg.ec", "Quick Equip", ec_opts, equip_control_to_u8(cs.draft.client.equip_control).to_u32(), marrow.rect(x, y, w, 17.0f32))
+        cs.draft.client.equip_control = equip_control_from_u8(ec_sel.to_u8()) ?? .MustNotCrouch
+        y += row_h
+        cs.draft.client.show_cosmetic_accessories = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.show_cos", "Show Cosmetic Rendering", cs.draft.client.show_cosmetic_accessories, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.client.force_null_render_replacement = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.force_null", "Force Empty Render Replacement", cs.draft.client.force_null_render_replacement, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.client.disable_empty_slot_screen_error = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.no_err", "Disable Empty Slot Warning", cs.draft.client.disable_empty_slot_screen_error, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        let (dt, df) = draw_labeled_edit(th, "acc.cfg.ddr", "No Default Render:", cs.disabled_renders_txt, "slot=ALL,...", x, y, w)
+        cs.disabled_renders_txt = move dt
+        focused = focused || df
+    } else if cs.tab == 2u8 {
+        cs.draft.screen.is_dark_mode = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.dark", "Dark Theme", cs.draft.screen.is_dark_mode, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.screen.show_unused_slots = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.unused", "Show Unused Slots", cs.draft.screen.show_unused_slots, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.screen.allow_slot_scrolling = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.scroll_en", "Allow Slot Scrolling", cs.draft.screen.allow_slot_scrolling, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.screen.always_show_crafting_grid = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.always_cr", "Always Show Crafting Grid", cs.draft.screen.always_show_crafting_grid, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.screen.show_equipped_stack_slot_type = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.show_st", "Show Equipped Slot Type", cs.draft.screen.show_equipped_stack_slot_type, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.screen.show_slot_darkening_effect = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.darken_s", "Show Slot Darkening Effect", cs.draft.screen.show_slot_darkening_effect, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        let tt_opts: [str; 4] = ["All", "Advanced", "Basic", "Disabled"]
+        let tt_sel: u32 = kit_vanilla.mc_cycle_button_sdk(th, "acc.cfg.tt", "Equip Tooltip", tt_opts, tooltip_info_to_u8(cs.draft.screen.equip_check_tooltip_type).to_u32(), marrow.rect(x, y, w, 17.0f32))
+        cs.draft.screen.equip_check_tooltip_type = tooltip_info_from_u8(tt_sel.to_u8())
+        y += row_h
+        cs.draft.screen.entity_looks_at_mouse_cursor = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.look", "Entity Follows Cursor", cs.draft.screen.entity_looks_at_mouse_cursor, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.screen.prioritize_creative_screen = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.prio_cr", "Prioritize Creative Screen", cs.draft.screen.prioritize_creative_screen, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.screen.keybind_ignores_other_targets = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.ign_tgt", "Keybind Ignores Other Targets", cs.draft.screen.keybind_ignores_other_targets, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.screen.back_button_closes_screen = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.back_cl", "Back Button Closes Screen", cs.draft.screen.back_button_closes_screen, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        let (ipx, ipy) = config_button_offset(cs.draft, "minecraft:player_inventory") ?? (66i32, 8i32)
+        let nipx: i32 = std.f32.floor(kit_vanilla.mc_slider_sdk(th, "acc.cfg.px", "Inventory Btn X: $ipx", ipx.to_f32(), -64.0f32, 200.0f32, 1.0f32, marrow.rect(x, y, w, 17.0f32)) + 0.5f32).to_i32()
+        y += row_h
+        let nipy: i32 = std.f32.floor(kit_vanilla.mc_slider_sdk(th, "acc.cfg.py", "Inventory Btn Y: $ipy", ipy.to_f32(), -64.0f32, 200.0f32, 1.0f32, marrow.rect(x, y, w, 17.0f32)) + 0.5f32).to_i32()
+        config_set_button_offset(mut cs.draft, "minecraft:player_inventory", nipx, nipy)
+        y += row_h
+        let (icx, icy) = config_button_offset(cs.draft, "minecraft:creative_player_inventory") ?? (96i32, 6i32)
+        let nicx: i32 = std.f32.floor(kit_vanilla.mc_slider_sdk(th, "acc.cfg.cx", "Creative Btn X: $icx", icx.to_f32(), -64.0f32, 220.0f32, 1.0f32, marrow.rect(x, y, w, 17.0f32)) + 0.5f32).to_i32()
+        y += row_h
+        let nicy: i32 = std.f32.floor(kit_vanilla.mc_slider_sdk(th, "acc.cfg.cy", "Creative Btn Y: $icy", icy.to_f32(), -64.0f32, 200.0f32, 1.0f32, marrow.rect(x, y, w, 17.0f32)) + 0.5f32).to_i32()
+        config_set_button_offset(mut cs.draft, "minecraft:creative_player_inventory", nicx, nicy)
+        y += row_h
+        let (ihx, ihy) = config_button_offset(cs.draft, "minecraft:horse_inventory") ?? (69i32, 18i32)
+        let nihx: i32 = std.f32.floor(kit_vanilla.mc_slider_sdk(th, "acc.cfg.hx", "Horse Btn X: $ihx", ihx.to_f32(), -64.0f32, 200.0f32, 1.0f32, marrow.rect(x, y, w, 17.0f32)) + 0.5f32).to_i32()
+        y += row_h
+        let nihy: i32 = std.f32.floor(kit_vanilla.mc_slider_sdk(th, "acc.cfg.hy", "Horse Btn Y: $ihy", ihy.to_f32(), -64.0f32, 200.0f32, 1.0f32, marrow.rect(x, y, w, 17.0f32)) + 0.5f32).to_i32()
+        config_set_button_offset(mut cs.draft, "minecraft:horse_inventory", nihx, nihy)
+    } else {
+        cs.draft.screen.hovered.brighten_hovered = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.hb", "Brighten Hovered", cs.draft.screen.hovered.brighten_hovered, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.screen.hovered.cycle_brightness = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.hc", "Cycle Brightness", cs.draft.screen.hovered.cycle_brightness, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.screen.hovered.line = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.hl", "Draw Hover Line", cs.draft.screen.hovered.line, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.screen.hovered.clickbait = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.hcb", "Clickbait Highlight", cs.draft.screen.hovered.clickbait, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.screen.unhovered.render_unhovered = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.ur", "Render Unhovered", cs.draft.screen.unhovered.render_unhovered, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        cs.draft.screen.unhovered.darken_unhovered = kit_vanilla.mc_toggle_sdk(th, "acc.cfg.ud", "Darken Unhovered", cs.draft.screen.unhovered.darken_unhovered, marrow.rect(x, y, w, 17.0f32))
+        y += row_h
+        let bpct: i32 = std.f32.floor(cs.draft.screen.unhovered.darkened_brightness * 100.0f32 + 0.5f32).to_i32()
+        cs.draft.screen.unhovered.darkened_brightness = clamp_f32_01(
+            kit_vanilla.mc_slider_sdk(th, "acc.cfg.ub", "Darkened Brightness: $bpct%", cs.draft.screen.unhovered.darkened_brightness, 0.0f32, 1.0f32, 0.05f32, marrow.rect(x, y, w, 17.0f32)),
+            0.5f32,
+        )
+        y += row_h
+        let opct: i32 = std.f32.floor(cs.draft.screen.unhovered.darkened_opacity * 100.0f32 + 0.5f32).to_i32()
+        cs.draft.screen.unhovered.darkened_opacity = clamp_f32_01(
+            kit_vanilla.mc_slider_sdk(th, "acc.cfg.uo", "Darkened Opacity: $opct%", cs.draft.screen.unhovered.darkened_opacity, 0.0f32, 1.0f32, 0.05f32, marrow.rect(x, y, w, 17.0f32)),
+            1.0f32,
+        )
+        y += row_h
+        let (mt, mf) = draw_labeled_edit(th, "acc.cfg.mods", "Slot Modifiers:", cs.modifiers_txt, "ring=1,charm=2", x, y, w)
+        cs.modifiers_txt = move mt
+        focused = focused || mf
+    }
+    marrow.Ui.pop_clip()
+    cs.any_text_focused = focused
+
+    // Footer buttons: Reset Defaults | Cancel | Save
+    let fy: f32 = py + ph - 23.0f32
+    let bw: f32 = std.f32.floor((pw - 16.0f32 - 8.0f32) / 3.0f32)
+    if kit_vanilla.mc_button_sdk(th, "acc.cfg.reset", labels.reset, true, marrow.rect(px + 8.0f32, fy, bw, 17.0f32)) {
+        let def: Config = config_default()
+        let keep_tab: u8 = cs.tab
+        config_screen_begin(mut cs, def)
+        cs.tab = keep_tab
+    }
+    if kit_vanilla.mc_button_sdk(th, "acc.cfg.cancel", labels.cancel, true, marrow.rect(px + 8.0f32 + bw + 4.0f32, fy, bw, 17.0f32)) {
+        cs.want_cancel = true
+    }
+    if kit_vanilla.mc_button_sdk(th, "acc.cfg.save", labels.save, true, marrow.rect(px + 8.0f32 + (bw + 4.0f32) * 2.0f32, fy, bw, 17.0f32)) {
+        cs.want_save = true
+    }
+}
+
+priv fn draw_labeled_edit(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    val: str,
+    placeholder: str,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> (str, bool) needs { marrow.Ui } {
+    let lw: f32 = 104.0f32
+    kit_vanilla.mc_label_sdk(th, "$id.lbl", label, x + 1.0f32, y + 4.0f32)
+    let res: marrow.InputResult = marrow.Ui.text_edit(
+        id, val, placeholder, 256u32, marrow.rect(x + lw, y, w - lw, 17.0f32), 0u8,
+    )
+    (res.value, res.focused)
+}

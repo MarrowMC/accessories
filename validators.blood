@@ -1,0 +1,611 @@
+namespace accessories
+
+// Slot validators, `ActionResponse` / `ValidationState` (upstream PR #375),
+// `AccessorySpec` registry, and zero-allocation tag/predicate evaluation.
+
+/// Three-state validation verdict (`io.wispforest.accessories.api.action.ValidationState`).
+@derive(Copy, Eq)
+pub enum ValidationState {
+    /// Validator does not apply; continue checking remaining validators.
+    Irrelevant
+    /// Validator explicitly permits the action.
+    Valid
+    /// Validator explicitly forbids the action.
+    Invalid
+}
+
+/// Resolves a `ValidationState` to a boolean using `fallback` when `Irrelevant`.
+@budget(max_heap_allocs: 0)
+pub fn validation_is_valid(state: ValidationState, fallback: bool) -> bool {
+    match state {
+        .Valid => true,
+        .Invalid => false,
+        .Irrelevant => fallback,
+    }
+}
+
+/// Structured reason code backing `ActionResponse` (zero heap allocation on hot paths).
+@derive(Copy, Eq)
+pub enum ReasonCode {
+    /// No specific reason recorded.
+    None
+    /// `accessories:all` allowed the item.
+    AlwaysValid
+    /// `accessories:none` rejected the item.
+    AlwaysInvalid
+    /// Matched `#accessories:<slot>`, `#<ns>:<slot>`, or `#accessories:any`.
+    TagMatch
+    /// Did not match slot tag (irrelevant unless no other validator allows).
+    TagMiss
+    /// Explicitly allowed by `accessories:slot_validation` component.
+    ComponentValid
+    /// Explicitly disallowed by `accessories:slot_validation` component.
+    ComponentInvalid
+    /// Qualified by `accessories:attributes` (`used_in_slot_validation = true`).
+    AttributeMatch
+    /// Qualified as a glider via config or `#accessories:valid_glider_equip`.
+    GliderAllowed
+    /// Qualified as a totem via config or `#accessories:valid_totem_equip`.
+    TotemAllowed
+    /// Qualified as a banner via config.
+    BannerAllowed
+    /// Matched `accessories_cosmetics:*` equipment slot.
+    CosmeticArmorMatch
+    /// Matched `accessories:entity_based` rule.
+    EntityRuleMatch
+    /// Denied by `accessories:entity_based` rule.
+    EntityRuleDenied
+    /// Denied by `AccessorySpec.allow_equip` or `allow_unequip`.
+    AccessoryDenied
+    /// Denied by `Curse of Binding` (`PREVENT_ARMOR_CHANGE`).
+    CurseBound
+    /// Denied because caller cannot modify the target entity.
+    EntityLocked
+    /// Denied because stack is poisoned (`META_ID_INVALID`) or unresolved across reload.
+    MetaUnresolved
+    /// Denied because stack is empty.
+    EmptyStack
+}
+
+/// Compact copyable result of one equip or unequip check (`ActionResponse`).
+@derive(Copy, Eq)
+pub struct ActionResponse {
+    /// Final validation verdict.
+    pub state: ValidationState
+    /// Primary reason code explaining `state`.
+    pub reason: ReasonCode
+}
+
+/// Returns a concise English fallback explanation for `reason` (used with `TooltipInfoType`).
+@budget(max_heap_allocs: 0)
+pub fn reason_message(reason: ReasonCode, advanced: bool) -> str {
+    match reason {
+        .None => if advanced { "No validator matched this slot." } else { "Cannot equip in this slot." },
+        .AlwaysValid => "Anything can fit in this slot.",
+        .AlwaysInvalid => "This slot cannot accept any accessory.",
+        .TagMatch => if advanced { "Matches slot item tag." } else { "Can be equipped into the slot." },
+        .TagMiss => if advanced { "Not in slot item tag." } else { "Cannot equip in this slot." },
+        .ComponentValid => if advanced { "Allowed by slot_validation component." } else { "Can be equipped into the slot." },
+        .ComponentInvalid => if advanced { "Disallowed by slot_validation component." } else { "Cannot equip in this slot." },
+        .AttributeMatch => if advanced { "Contains attributes for this slot." } else { "Can be equipped into the slot." },
+        .GliderAllowed => if advanced { "Glider allowed in this slot." } else { "Can be equipped into the slot." },
+        .TotemAllowed => if advanced { "Totem allowed in this slot." } else { "Can be equipped into the slot." },
+        .BannerAllowed => if advanced { "Banner allowed in this slot." } else { "Can be equipped into the slot." },
+        .CosmeticArmorMatch => if advanced { "Matches cosmetic equipment slot." } else { "Can be equipped into the slot." },
+        .EntityRuleMatch => "Allowed for this entity.",
+        .EntityRuleDenied => "Not allowed for this entity.",
+        .AccessoryDenied => "Rejected by accessory rules.",
+        .CurseBound => "Bound to you until death!",
+        .EntityLocked => "You cannot modify this entity.",
+        .MetaUnresolved => "Item metadata locked (pending reload restore).",
+        .EmptyStack => "",
+    }
+}
+
+/// Declarative per-item `Accessory` behavior descriptor registered by downstream mods via `api.blood`.
+@derive(Copy, Eq)
+pub struct AccessorySpec {
+    /// Canonical `xxh64("ns:path", 0)` of the item.
+    pub item_hash: u64
+    /// Owning mod slot index (`0` for built-in).
+    pub owner_mod_slot: u32
+    /// Default death drop rule when the slot's own rule is `Default`.
+    pub drop_rule: DropRule
+    /// Maximum stack size in an accessory slot (`0` = default `1`).
+    pub max_stack: u16
+    /// Whether this item can be equipped at all.
+    pub allow_equip: bool
+    /// Whether this item can be unequipped in Survival (in addition to `Curse of Binding`).
+    pub allow_unequip: bool
+    /// Whether right-click quick-equip from hand is allowed.
+    pub can_equip_from_use: bool
+    /// Whether dispensers may equip this item onto an entity.
+    pub can_equip_from_dispenser: bool
+    /// Sound event `xxh64` played on equip (`0` = `minecraft:item.armor.equip_generic`).
+    pub equip_sound_hash: u64
+    /// `PiglinNeutralInducer` override.
+    pub piglin_neutral: TriState
+    /// `AllowWalkingOnSnow` override.
+    pub walk_on_snow: TriState
+    /// `ShouldFreezeEntity` override.
+    pub can_freeze: TriState
+    /// `IsGazeDisguised` (Enderman mask) override.
+    pub gaze_disguise: TriState
+    /// Additive `FortuneAdjustment` bonus level.
+    pub fortune_bonus: i16
+    /// Additive `LootingAdjustment` bonus level.
+    pub looting_bonus: i16
+    /// Whether `accessories` should skip default 3D rendering (empty/custom renderer).
+    pub hide_default_render: bool
+}
+
+/// Returns a default `AccessorySpec` for `item_hash`.
+@budget(max_heap_allocs: 0)
+pub fn accessory_spec_default(item_hash: u64) -> AccessorySpec {
+    AccessorySpec {
+        item_hash: item_hash
+        owner_mod_slot: 0u32
+        drop_rule: .Default
+        max_stack: 1u16
+        allow_equip: true
+        allow_unequip: true
+        can_equip_from_use: true
+        can_equip_from_dispenser: true
+        equip_sound_hash: 0u64
+        piglin_neutral: .Default
+        walk_on_snow: .Default
+        can_freeze: .Default
+        gaze_disguise: .Default
+        fortune_bonus: 0i16
+        looting_bonus: 0i16
+        hide_default_render: false
+    }
+}
+
+/// Entity-based validator rule (`accessories:entity_based` or custom predicate ID).
+@derive(Copy, Eq)
+pub struct EntityPredicateRule {
+    /// Validator ID hash (`xxh64("ns:path", 0)`).
+    pub predicate_hash: u64
+    /// Required entity type hash (`0` = any entity).
+    pub entity_type_hash: u64
+    /// Required item hash (`0` = any item).
+    pub item_hash: u64
+    /// Required slot hash (`0` = any slot).
+    pub slot_hash: u64
+    /// `true` to allow, `false` to deny when matched.
+    pub allow: bool
+}
+
+/// Pure `(tag_hash, item_hash)` pair used by `TagIndex` for zero-alloc tests and cached lookups.
+@derive(Copy, Eq)
+pub struct TagPair {
+    /// `xxh64("ns:tag", 0)`.
+    pub tag_hash: u64
+    /// `xxh64("ns:entry", 0)`.
+    pub entry_hash: u64
+}
+
+/// Registry of `AccessorySpec`s, custom `EntityPredicateRule`s, and optional pure `TagPair`s.
+pub struct ValidatorTable {
+    /// Per-item `AccessorySpec` registrations.
+    pub specs: Vec<AccessorySpec>
+    /// Registered entity-based / custom validator rules.
+    pub entity_rules: Vec<EntityPredicateRule>
+    /// Pure/in-memory tag pairs (used in pure tests and merged with live `Data.tag_has`).
+    pub extra_tags: Vec<TagPair>
+}
+
+/// Creates an empty `ValidatorTable`.
+pub fn validator_table_new() -> ValidatorTable {
+    ValidatorTable {
+        specs: []
+        entity_rules: []
+        extra_tags: []
+    }
+}
+
+/// Registers or replaces an `AccessorySpec` in `vt`.
+pub fn validator_register_spec(mut vt: ValidatorTable, spec: AccessorySpec) -> bool {
+    if spec.item_hash == 0u64 { return false }
+    for i in 0u64..vt.specs.len() {
+        if vt.specs[i].item_hash == spec.item_hash {
+            vt.specs[i] = spec
+            return true
+        }
+    }
+    if vt.specs.len() >= 4096u64 { return false }
+    vt.specs.push(spec)
+    true
+}
+
+/// Finds an `AccessorySpec` for `item_hash`, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn validator_find_spec(vt: ValidatorTable, item_hash: u64) -> Option<AccessorySpec> {
+    if item_hash == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < vt.specs.len() {
+        if vt.specs[i].item_hash == item_hash {
+            return .Some(vt.specs[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Adds an in-memory `(tag_hash, entry_hash)` membership pair (idempotent).
+pub fn validator_add_tag(mut vt: ValidatorTable, tag_hash: u64, entry_hash: u64) {
+    if tag_hash == 0u64 || entry_hash == 0u64 { return }
+    if validator_has_extra_tag(vt, tag_hash, entry_hash) { return }
+    if vt.extra_tags.len() < 16_384u64 {
+        vt.extra_tags.push(TagPair { tag_hash: tag_hash, entry_hash: entry_hash })
+    }
+}
+
+/// Zero-allocation check against `vt.extra_tags`.
+@budget(max_heap_allocs: 0)
+pub fn validator_has_extra_tag(vt: ValidatorTable, tag_hash: u64, entry_hash: u64) -> bool {
+    let i: u64 = 0u64
+    while i < vt.extra_tags.len() {
+        if vt.extra_tags[i].tag_hash == tag_hash && vt.extra_tags[i].entry_hash == entry_hash {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the effective maximum stack size of `stack` inside an accessory slot.
+/// Mirrors upstream `Accessory.maxStackSize` + `AccessoryStackSettings`.
+@budget(max_heap_allocs: 0)
+pub fn accessory_max_stack(
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    stack: AccessoryStack,
+) -> u32 {
+    if stack_is_empty(stack) { return DEFAULT_ACCESSORY_MAX_STACK }
+    let item_max: u32 = if stack.max_stack == 0u16 { 64u32 } else if stack.max_stack > 99u16 { 99u32 } else { stack.max_stack.to_u32() }
+    if component_store_find(comps, stack.comp_id) is .Some(ci) {
+        let ss: StackSettings = comps.entries[ci].stack_settings
+        if ss.size_override > 0u16 {
+            let ov: u32 = ss.size_override.to_u32()
+            return if ov < item_max { ov } else { item_max }
+        }
+        if ss.use_stack_size {
+            return item_max
+        }
+    }
+    if validator_find_spec(vt, stack.item_hash) is .Some(spec) {
+        if spec.max_stack > 0u16 {
+            let sm: u32 = spec.max_stack.to_u32()
+            return if sm < item_max { sm } else { item_max }
+        }
+    }
+    DEFAULT_ACCESSORY_MAX_STACK
+}
+
+/// Returns `true` when `item_hash` is a vanilla `minecraft:elytra` or carries `STACK_FLAG_GLIDER`.
+@budget(max_heap_allocs: 0)
+pub fn stack_is_glider(stack: AccessoryStack) -> bool {
+    (stack.flags & STACK_FLAG_GLIDER) != 0u16
+        || stack.item_hash == prim.id_hash_full("minecraft:elytra")
+}
+
+/// Returns `true` when `item_hash` is `minecraft:totem_of_undying` or carries `STACK_FLAG_DEATH_PROTECTION`.
+@budget(max_heap_allocs: 0)
+pub fn stack_is_totem(stack: AccessoryStack) -> bool {
+    (stack.flags & STACK_FLAG_DEATH_PROTECTION) != 0u16
+        || stack.item_hash == prim.id_hash_full("minecraft:totem_of_undying")
+}
+
+/// Returns `true` when `stack` is a banner (`STACK_FLAG_BANNER` or any of the 16 vanilla banners).
+@budget(max_heap_allocs: 0)
+pub fn stack_is_banner(stack: AccessoryStack) -> bool {
+    if (stack.flags & STACK_FLAG_BANNER) != 0u16 {
+        return true
+    }
+    let h: u64 = stack.item_hash
+    h == prim.id_hash_full("minecraft:white_banner")
+        || h == prim.id_hash_full("minecraft:orange_banner")
+        || h == prim.id_hash_full("minecraft:magenta_banner")
+        || h == prim.id_hash_full("minecraft:light_blue_banner")
+        || h == prim.id_hash_full("minecraft:yellow_banner")
+        || h == prim.id_hash_full("minecraft:lime_banner")
+        || h == prim.id_hash_full("minecraft:pink_banner")
+        || h == prim.id_hash_full("minecraft:gray_banner")
+        || h == prim.id_hash_full("minecraft:light_gray_banner")
+        || h == prim.id_hash_full("minecraft:cyan_banner")
+        || h == prim.id_hash_full("minecraft:purple_banner")
+        || h == prim.id_hash_full("minecraft:blue_banner")
+        || h == prim.id_hash_full("minecraft:brown_banner")
+        || h == prim.id_hash_full("minecraft:green_banner")
+        || h == prim.id_hash_full("minecraft:red_banner")
+        || h == prim.id_hash_full("minecraft:black_banner")
+}
+
+/// Evaluates all validators on `slot_type` for `stack` (pure, zero-allocation).
+///
+/// `slot_tag_matched` is pre-evaluated by the caller from `Data.tag_has` (in live
+/// code) or `false` (in pure code, which still checks `vt.extra_tags` and `STACK_FLAG_TAG_ANY`).
+@budget(max_heap_allocs: 0)
+pub fn validate_slot_insert_pure(
+    slot_type: SlotType,
+    stack: AccessoryStack,
+    entity_type_hash: u64,
+    content_opts: ContentOptions,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    slot_tag_matched: bool,
+) -> ActionResponse {
+    if stack_is_empty(stack) {
+        return ActionResponse { state: .Invalid, reason: .EmptyStack }
+    }
+    if stack_is_poisoned(stack) || stack_is_meta_unresolved(stack) {
+        return ActionResponse { state: .Invalid, reason: .MetaUnresolved }
+    }
+
+    let h_all: u64 = prim.id_hash_full(PRED_ALL)
+    let h_none: u64 = prim.id_hash_full(PRED_NONE)
+    let h_tag: u64 = prim.id_hash_full(PRED_TAG)
+    let h_comp: u64 = prim.id_hash_full(PRED_COMPONENT)
+    let h_attr: u64 = prim.id_hash_full(PRED_ATTRIBUTE)
+    let h_elytra: u64 = prim.id_hash_full(PRED_ELYTRA)
+    let h_totem: u64 = prim.id_hash_full(PRED_TOTEM)
+    let h_banner: u64 = prim.id_hash_full(PRED_BANNER)
+    let h_cos_head: u64 = prim.id_hash_full(SLOT_COSMETIC_HEAD)
+    let h_cos_chest: u64 = prim.id_hash_full(SLOT_COSMETIC_CHEST)
+    let h_cos_legs: u64 = prim.id_hash_full(SLOT_COSMETIC_LEGS)
+    let h_cos_feet: u64 = prim.id_hash_full(SLOT_COSMETIC_FEET)
+    let h_cos_body: u64 = prim.id_hash_full(SLOT_COSMETIC_ANIMAL_BODY)
+    let h_cos_saddle: u64 = prim.id_hash_full(SLOT_COSMETIC_SADDLE)
+    let h_any_tag: u64 = prim.id_hash_full("accessories:any")
+    let h_all_tag: u64 = prim.id_hash_full("accessories:all")
+    let h_any_slot: u64 = prim.id_hash_full(SLOT_ANY)
+
+    let verdict: ActionResponse = ActionResponse { state: .Irrelevant, reason: .None }
+
+    // Check explicit component invalid-slot override first when `accessories:component` is present,
+    // so an item with `invalid_slots: ["hat"]` cannot sneak past via `accessories:tag`.
+    let has_comp_pred: bool = u64_slice_contains(slot_type.validator_hashes.view_of(), h_comp)
+    if has_comp_pred {
+        if component_store_find(comps, stack.comp_id) is .Some(ci) {
+            if str_list_contains_slot(comps.entries[ci].invalid_slots.view_of(), slot_type.name, true) {
+                return ActionResponse { state: .Invalid, reason: .ComponentInvalid }
+            }
+        }
+    }
+
+    let i: u64 = 0u64
+    while i < slot_type.validator_hashes.len() {
+        let ph: u64 = slot_type.validator_hashes[i]
+        if ph == h_all {
+            verdict = ActionResponse { state: .Valid, reason: .AlwaysValid }
+        } else if ph == h_none {
+            verdict = ActionResponse { state: .Invalid, reason: .AlwaysInvalid }
+        } else if ph == h_tag {
+            let matched: bool = slot_tag_matched
+                || (stack.flags & STACK_FLAG_TAG_ANY) != 0u16
+                || validator_has_extra_tag(vt, slot_type.tag_hash, stack.item_hash)
+                || validator_has_extra_tag(vt, h_any_tag, stack.item_hash)
+                || validator_has_extra_tag(vt, h_all_tag, stack.item_hash)
+            if matched {
+                verdict = ActionResponse { state: .Valid, reason: .TagMatch }
+            } else if verdict.reason == .None {
+                verdict.reason = .TagMiss
+            }
+        } else if ph == h_comp {
+            if component_store_find(comps, stack.comp_id) is .Some(ci) {
+                if str_list_contains_slot(comps.entries[ci].invalid_slots.view_of(), slot_type.name, true) {
+                    verdict = ActionResponse { state: .Invalid, reason: .ComponentInvalid }
+                } else if str_list_contains_slot(comps.entries[ci].valid_slots.view_of(), slot_type.name, true) {
+                    verdict = ActionResponse { state: .Valid, reason: .ComponentValid }
+                }
+            }
+        } else if ph == h_attr {
+            if component_store_find(comps, stack.comp_id) is .Some(ci) {
+                let ai: u64 = 0u64
+                while ai < comps.entries[ci].attributes.len() {
+                    let sh: u64 = comps.entries[ci].attributes[ai].slot_hash
+                    if comps.entries[ci].attributes[ai].used_in_slot_validation
+                        && (sh == slot_type.name_hash || sh == h_any_slot)
+                    {
+                        verdict = ActionResponse { state: .Valid, reason: .AttributeMatch }
+                        break
+                    }
+                    ai += 1u64
+                }
+            }
+        } else if ph == h_elytra {
+            if stack_is_glider(stack) {
+                if content_opts.allow_glider_equip
+                    && str_list_contains_slot(content_opts.valid_glider_slots.view_of(), slot_type.name, true)
+                {
+                    verdict = ActionResponse { state: .Valid, reason: .GliderAllowed }
+                } else if slot_type.name == SLOT_CAPE
+                    && ((stack.flags & STACK_FLAG_TAG_GLIDER) != 0u16
+                        || validator_has_extra_tag(vt, prim.id_hash_full("accessories:valid_glider_equip"), stack.item_hash))
+                {
+                    verdict = ActionResponse { state: .Valid, reason: .GliderAllowed }
+                }
+            }
+        } else if ph == h_totem {
+            // Note: fixes upstream 1.21.11 PR #375 inverted `if (stack.has(DEATH_PROTECTION)) return;` typo.
+            if stack_is_totem(stack) {
+                if content_opts.allow_totem_equip
+                    && str_list_contains_slot(content_opts.valid_totem_slots.view_of(), slot_type.name, true)
+                {
+                    verdict = ActionResponse { state: .Valid, reason: .TotemAllowed }
+                } else if slot_type.name == SLOT_CHARM
+                    && ((stack.flags & STACK_FLAG_TAG_TOTEM) != 0u16
+                        || validator_has_extra_tag(vt, prim.id_hash_full("accessories:valid_totem_equip"), stack.item_hash))
+                {
+                    verdict = ActionResponse { state: .Valid, reason: .TotemAllowed }
+                }
+            }
+        } else if ph == h_banner {
+            if stack_is_banner(stack)
+                && content_opts.allow_banner_equip
+                && str_list_contains_slot(content_opts.valid_banner_slots.view_of(), slot_type.name, true)
+            {
+                verdict = ActionResponse { state: .Valid, reason: .BannerAllowed }
+            }
+        } else if ph == h_cos_head {
+            if stack.equip_slot == marrow.ITEM_EQUIP_HEAD {
+                verdict = ActionResponse { state: .Valid, reason: .CosmeticArmorMatch }
+            }
+        } else if ph == h_cos_chest {
+            if stack.equip_slot == marrow.ITEM_EQUIP_CHEST {
+                verdict = ActionResponse { state: .Valid, reason: .CosmeticArmorMatch }
+            }
+        } else if ph == h_cos_legs {
+            if stack.equip_slot == marrow.ITEM_EQUIP_LEGS {
+                verdict = ActionResponse { state: .Valid, reason: .CosmeticArmorMatch }
+            }
+        } else if ph == h_cos_feet {
+            if stack.equip_slot == marrow.ITEM_EQUIP_FEET {
+                verdict = ActionResponse { state: .Valid, reason: .CosmeticArmorMatch }
+            }
+        } else if ph == h_cos_body {
+            if stack.equip_slot == marrow.ITEM_EQUIP_BODY {
+                verdict = ActionResponse { state: .Valid, reason: .CosmeticArmorMatch }
+            }
+        } else if ph == h_cos_saddle {
+            if stack.equip_slot == marrow.ITEM_EQUIP_SADDLE {
+                verdict = ActionResponse { state: .Valid, reason: .CosmeticArmorMatch }
+            }
+        } else {
+            let ri: u64 = 0u64
+            while ri < vt.entity_rules.len() {
+                let r: EntityPredicateRule = vt.entity_rules[ri]
+                if r.predicate_hash == ph
+                    && (r.entity_type_hash == 0u64 || r.entity_type_hash == entity_type_hash)
+                    && (r.item_hash == 0u64 || r.item_hash == stack.item_hash)
+                    && (r.slot_hash == 0u64 || r.slot_hash == slot_type.name_hash)
+                {
+                    verdict = if r.allow {
+                        ActionResponse { state: .Valid, reason: .EntityRuleMatch }
+                    } else {
+                        ActionResponse { state: .Invalid, reason: .EntityRuleDenied }
+                    }
+                    break
+                }
+                ri += 1u64
+            }
+        }
+
+        if verdict.state != .Irrelevant {
+            break
+        }
+        i += 1u64
+    }
+
+    if verdict.state != .Valid {
+        return ActionResponse { state: .Invalid, reason: verdict.reason }
+    }
+
+    // Also enforce `Accessory.canEquip` via registered `AccessorySpec`.
+    if validator_find_spec(vt, stack.item_hash) is .Some(spec) {
+        if !spec.allow_equip {
+            return ActionResponse { state: .Invalid, reason: .AccessoryDenied }
+        }
+    }
+    verdict
+}
+
+/// Evaluates `validate_slot_insert_pure` using live `marrow.Data.tag_has` for `#accessories:<slot>` and `#accessories:any`.
+pub fn validate_slot_insert_live(
+    slot_type: SlotType,
+    stack: AccessoryStack,
+    entity_type_hash: u64,
+    content_opts: ContentOptions,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+) -> ActionResponse needs { marrow.Data } {
+    if stack_is_empty(stack) {
+        return ActionResponse { state: .Invalid, reason: .EmptyStack }
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(stack.item_hash)
+    let tag_hit: bool = marrow.Data.tag_has(slot_type.tag_hash, rk)
+        || marrow.Data.tag_has(prim.id_hash_full("accessories:any"), rk)
+        || marrow.Data.tag_has(prim.id_hash_full("accessories:all"), rk)
+    let enriched: AccessoryStack = stack
+    if marrow.Data.tag_has(prim.id_hash_full("minecraft:banners"), rk) {
+        enriched.flags = enriched.flags | STACK_FLAG_BANNER
+    }
+    if marrow.Data.tag_has(prim.id_hash_full("accessories:valid_glider_equip"), rk) {
+        enriched.flags = enriched.flags | STACK_FLAG_TAG_GLIDER
+    }
+    if marrow.Data.tag_has(prim.id_hash_full("accessories:valid_totem_equip"), rk) {
+        enriched.flags = enriched.flags | STACK_FLAG_TAG_TOTEM
+    }
+    validate_slot_insert_pure(slot_type, enriched, entity_type_hash, content_opts, vt, comps, tag_hit)
+}
+
+/// Evaluates whether `stack` may be unequipped from an accessory (or armor) slot.
+/// Enforces `Curse of Binding` (`PREVENT_ARMOR_CHANGE`) in non-Creative modes and `AccessorySpec.allow_unequip`.
+@budget(max_heap_allocs: 0)
+pub fn validate_slot_unequip(
+    stack: AccessoryStack,
+    is_creative: bool,
+    is_cosmetic: bool,
+    vt: ValidatorTable,
+) -> ActionResponse {
+    if stack_is_empty(stack) {
+        return ActionResponse { state: .Valid, reason: .None }
+    }
+    if stack_is_poisoned(stack) || stack_is_meta_unresolved(stack) {
+        return ActionResponse { state: .Invalid, reason: .MetaUnresolved }
+    }
+    if !is_creative && stack_has_binding_curse(stack) {
+        return ActionResponse { state: .Invalid, reason: .CurseBound }
+    }
+    if !is_cosmetic && !is_creative {
+        if validator_find_spec(vt, stack.item_hash) is .Some(spec) {
+            if !spec.allow_unequip {
+                return ActionResponse { state: .Invalid, reason: .AccessoryDenied }
+            }
+        }
+    }
+    ActionResponse { state: .Valid, reason: .None }
+}
+
+/// Checks whether `stack` may be placed into vanilla player armor slot `36..=39`.
+@budget(max_heap_allocs: 0)
+pub fn can_place_vanilla_armor(inv_slot: u16, stack: AccessoryStack) -> bool {
+    if stack_is_empty(stack) || stack_is_poisoned(stack) || stack_is_meta_unresolved(stack) {
+        return false
+    }
+    let want: u8 = armor_inv_slot_equip_code(inv_slot)
+    if want == marrow.ITEM_EQUIP_NONE {
+        return true
+    }
+    stack.equip_slot == want
+}
+
+/// Returns `true` when `slot_type` is considered "used" (has a configured vanilla item,
+/// an equipped item, or a registered/tagged item in `used_slot_hashes`).
+@budget(max_heap_allocs: 0)
+pub fn slot_is_used_by_config(slot_type: SlotType, content_opts: ContentOptions) -> bool {
+    if content_opts.allow_banner_equip
+        && u64_slice_contains(slot_type.validator_hashes.view_of(), prim.id_hash_full(PRED_BANNER))
+        && str_list_contains_slot(content_opts.valid_banner_slots.view_of(), slot_type.name, true)
+    {
+        return true
+    }
+    if content_opts.allow_glider_equip
+        && u64_slice_contains(slot_type.validator_hashes.view_of(), prim.id_hash_full(PRED_ELYTRA))
+        && str_list_contains_slot(content_opts.valid_glider_slots.view_of(), slot_type.name, true)
+    {
+        return true
+    }
+    if content_opts.allow_totem_equip
+        && u64_slice_contains(slot_type.validator_hashes.view_of(), prim.id_hash_full(PRED_TOTEM))
+        && str_list_contains_slot(content_opts.valid_totem_slots.view_of(), slot_type.name, true)
+    {
+        return true
+    }
+    if u64_slice_contains(slot_type.validator_hashes.view_of(), prim.id_hash_full(PRED_ALL)) {
+        return true
+    }
+    false
+}

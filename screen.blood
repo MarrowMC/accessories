@@ -1,0 +1,1332 @@
+namespace accessories
+
+// Native `AccessoriesScreen` v2 rendered with `kit_vanilla` 9-slice bevels
+// (classic `#C6C6C6` light stone and `#2D2F33` dark slate), integer-pixel
+// snapped, zero rounded pills, zero Mojang-derived bundled container sheets.
+
+priv const SPR_BACK: str = "assets/accessories/textures/gui/accessories_back_icon.png"
+priv const SPR_BACK_HOV: str = "assets/accessories/textures/gui/accessories_back_icon_hovered.png"
+priv const SPR_COSMETIC: str = "assets/accessories/textures/gui/cosmetic_toggle_icon.png"
+priv const SPR_COSMETIC_HOV: str = "assets/accessories/textures/gui/cosmetic_toggle_icon_hovered.png"
+priv const SPR_CHARM: str = "assets/accessories/textures/gui/charm_toggle_icon.png"
+priv const SPR_CHARM_HOV: str = "assets/accessories/textures/gui/charm_toggle_icon_hovered.png"
+priv const SPR_CRAFT: str = "assets/accessories/textures/gui/crafting_toggle_icon.png"
+priv const SPR_CRAFT_HOV: str = "assets/accessories/textures/gui/crafting_toggle_icon_hovered.png"
+priv const SPR_SETTINGS: str = "assets/accessories/textures/gui/settings_icon.png"
+priv const SPR_SETTINGS_HOV: str = "assets/accessories/textures/gui/settings_icon_hovered.png"
+priv const SPR_RESET: str = "assets/accessories/textures/gui/reset_icon.png"
+priv const SPR_RESET_HOV: str = "assets/accessories/textures/gui/reset_icon_hovered.png"
+priv const SPR_UNUSED_SHOWN: str = "assets/accessories/textures/gui/sprites/widget/unused_slots_shown.png"
+priv const SPR_UNUSED_HIDDEN: str = "assets/accessories/textures/gui/sprites/widget/unused_slots_hidden.png"
+priv const SPR_CLICKBAIT: str = "assets/accessories/textures/gui/sprites/highlight/clickbait.png"
+
+priv const COLOR_COSMETIC_RIM: u32 = 0x55C855CCu32
+priv const COLOR_DARKEN_INVALID: u32 = 0x00000078u32
+priv const COLOR_BACKDROP: u32 = 0x00000090u32
+priv const COLOR_PREVIEW_BG: u32 = 0x0A0A0CFFu32
+priv const COLOR_GROUP_ACTIVE: u32 = 0x55C855FFu32
+priv const COLOR_GROUP_HOVER_LINK: u32 = 0xFFD966FFu32
+priv const COLOR_WHITE: u32 = 0xFFFF_FFFFu32
+
+/// One visible slot entry in the `AccessoriesScreen` slot module.
+@derive(Copy, Eq)
+pub struct VisibleAccSlot {
+    /// Index into `SlotRegistry.slots`.
+    pub reg_idx: u32
+    /// Index into `EntityHolder.containers`.
+    pub cont_idx: u32
+    /// Zero-based slot index within the container.
+    pub slot_idx: u32
+    /// `SlotType.name_hash`.
+    pub slot_hash: u64
+    /// Owning `SlotGroup.name_hash`.
+    pub group_hash: u64
+}
+
+/// Session-only client UI state for `AccessoriesScreen` (never persisted!).
+pub struct ClientScreenState {
+    /// `true` while the client has an active `AccessoriesScreen` session.
+    pub open: bool
+    /// `true` once the host reported `gui_screen_id() == ACCESSORIES_SCREEN_ID` for this session.
+    pub host_seen_open: bool
+    /// Grace ticks allowing `mc.execute` to install `MarrowScreen` after `SyncSession`.
+    pub open_grace_ticks: u8
+    /// Authoritative `screen_rev` from the server's `SyncSession`.
+    pub screen_rev: u32
+    /// Target entity UUID.
+    pub target_uuid: Uuid128
+    /// Target entity live handle bits (`0` when viewing self).
+    pub target_entity_bits: u64
+    /// Target entity type hash.
+    pub target_type_hash: u64
+    /// `true` when viewing/editing the local player.
+    pub is_self: bool
+    /// Server-synced cursor-carried stack.
+    pub carried: AccessoryStack
+    /// Server-synced 2x2 crafting grid inputs.
+    pub craft: [AccessoryStack; 4]
+    /// Server-synced 2x2 crafting grid output.
+    pub craft_out: AccessoryStack
+    /// Current 0-based page when `widget_type == WIDGET_PAGINATED`.
+    pub page: u32
+    /// Manual entity preview yaw in degrees (dragged in preview well).
+    pub preview_yaw: f32
+    /// Manual entity preview pitch in degrees.
+    pub preview_pitch: f32
+    /// `true` while dragging inside the entity preview well.
+    pub dragging_preview: bool
+    /// Last mouse X during preview drag.
+    pub drag_last_x: f32
+    /// Last mouse Y during preview drag.
+    pub drag_last_y: f32
+    /// Previous frame mouse-button mask (for backdrop click edge detection).
+    pub prev_mouse_buttons: u32
+    /// Pending `C2sPacket`s emitted during rendering to be flushed on `Net`.
+    pub outbox: Vec<C2sPacket>
+    /// Request to close `AccessoriesScreen` and open `ConfigScreen`.
+    pub want_open_config: bool
+    /// Request to close `AccessoriesScreen`.
+    pub want_close: bool
+    /// `true` when a client-side config option changed inside the inline settings drawer.
+    pub config_dirty: bool
+    /// Group hash of the currently hovered accessory slot (for highlighting its group button).
+    pub hovered_group_hash: u64
+    /// Slot hash of the currently hovered accessory slot.
+    pub hovered_slot_hash: u64
+    /// One-time empty-slot warning already shown this session.
+    pub warned_empty_slots: bool
+}
+
+/// Returns a closed, zeroed `ClientScreenState`.
+pub fn client_screen_state_new() -> ClientScreenState {
+    ClientScreenState {
+        open: false
+        host_seen_open: false
+        open_grace_ticks: 0u8
+        screen_rev: 0u32
+        target_uuid: uuid_zero()
+        target_entity_bits: 0u64
+        target_type_hash: 0u64
+        is_self: true
+        carried: stack_empty()
+        craft: [stack_empty(); 4]
+        craft_out: stack_empty()
+        page: 0u32
+        preview_yaw: -25.0f32
+        preview_pitch: 8.0f32
+        dragging_preview: false
+        drag_last_x: 0.0f32
+        drag_last_y: 0.0f32
+        prev_mouse_buttons: 0u32
+        outbox: []
+        want_open_config: false
+        want_close: false
+        config_dirty: false
+        hovered_group_hash: 0u64
+        hovered_slot_hash: 0u64
+        warned_empty_slots: false
+    }
+}
+
+/// Clears all transient `AccessoriesScreen` state (prevents ghost screens across reload/shutdown).
+pub fn client_screen_reset(mut s: ClientScreenState) {
+    s.open = false
+    s.host_seen_open = false
+    s.open_grace_ticks = 0u8
+    s.screen_rev = 0u32
+    s.target_uuid = uuid_zero()
+    s.target_entity_bits = 0u64
+    s.target_type_hash = 0u64
+    s.is_self = true
+    s.carried = stack_empty()
+    s.craft = [stack_empty(); 4]
+    s.craft_out = stack_empty()
+    s.page = 0u32
+    s.dragging_preview = false
+    s.prev_mouse_buttons = 0u32
+    s.outbox.clear()
+    s.want_open_config = false
+    s.want_close = false
+    s.config_dirty = false
+    s.hovered_group_hash = 0u64
+    s.hovered_slot_hash = 0u64
+}
+
+/// Collects the ordered list of visible non-cosmetic-armor accessory slots for `holder`.
+pub fn collect_visible_slots(
+    reg: SlotRegistry,
+    holder: EntityHolder,
+    opts: PlayerOptions,
+    content_opts: ContentOptions,
+    tagged_used: [u64],
+) -> Vec<VisibleAccSlot> {
+    let out: Vec<VisibleAccSlot> = []
+    let has_filter: bool = opts.filtered_groups.len() > 0u64
+    for ri in 0u64..reg.slots.len() {
+        let sh: u64 = reg.slots[ri].name_hash
+        if is_cosmetic_armor_slot_hash(sh) { continue }
+        let .Some(ci) = holder_find_container(holder, sh) else { continue }
+        let gh: u64 = registry_group_of_slot(reg, sh)
+        if has_filter && !player_options_has_group(opts, gh) {
+            continue
+        }
+        if !opts.show_unused_slots {
+            let used: bool = container_has_any_item(holder.containers[ci])
+                || slot_is_used_by_config(reg.slots[ri], content_opts)
+                || u64_slice_contains(tagged_used, sh)
+            if !used { continue }
+        }
+        let n: u64 = holder.containers[ci].items.len()
+        for si in 0u64..n {
+            out.push(VisibleAccSlot {
+                reg_idx: ri.to_u32()
+                cont_idx: ci.to_u32()
+                slot_idx: si.to_u32()
+                slot_hash: sh
+                group_hash: gh
+            })
+        }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_in(mx: f32, my: f32, r: marrow.Rect) -> bool {
+    r.w > 0.0f32 && r.h > 0.0f32 && mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn snap(v: f32) -> f32 {
+    std.f32.floor(v)
+}
+
+/// Builds a `marrow.ItemView` for rendering `st` in `Ui.slot_ex` or `Ui.item`.
+pub fn make_item_view(cat: ItemCatalog, st: AccessoryStack) -> marrow.ItemView {
+    if stack_is_empty(st) {
+        return marrow.item_view_empty()
+    }
+    let id: str = item_catalog_id(cat, st.item_hash)
+    let rk: resource.ResourceKey = stack_to_drop_key(st)
+    marrow.ItemView {
+        id: move id
+        nbt_hash: st.meta_id.to_u64()
+        count: st.count
+        max_damage: st.max_damage
+        damage: st.damage
+        cooldown01: 0.0f32
+        glint: (st.flags & STACK_FLAG_GLINT) != 0u16
+        is_fluid: false
+        key: rk.bits
+        count_i64: st.count.to_i64()
+    }
+}
+
+priv fn draw_empty_slot_icon(vfs_hash: u64, id_hash: u64, slot_r: marrow.Rect, dark: bool) needs { marrow.Ui } {
+    let dst: marrow.Rect = marrow.rect(slot_r.x + 1.0f32, slot_r.y + 1.0f32, 16.0f32, 16.0f32)
+    let src: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32)
+    let tint: u32 = if dark { 0xC8CCD4CCu32 } else { 0xFFFF_FFFFu32 }
+    if !marrow.Ui.sprite(vfs_hash, src, dst, tint) && id_hash != 0u64 {
+        let _ = marrow.Ui.sprite(id_hash, src, dst, tint)
+    }
+}
+
+priv fn draw_vanilla_slot_icon(sprite_id: str, slot_r: marrow.Rect, dark: bool) needs { marrow.Ui } {
+    let vfs: str = sprite_id_to_vfs_path(sprite_id)
+    draw_empty_slot_icon(prim.id_hash_full(vfs), prim.id_hash_full(sprite_id), slot_r, dark)
+}
+
+/// Draws a crisp 5x5 beveled visibility toggle dot at the top-right corner of `slot_r`.
+/// Returns `(clicked, hovered)`.
+priv fn draw_vis_dot(
+    id: str,
+    slot_r: marrow.Rect,
+    visible: bool,
+    mx: f32,
+    my: f32,
+) -> (bool, bool) needs { marrow.Ui } {
+    let dr: marrow.Rect = marrow.rect(slot_r.x + slot_r.w - 5.0f32, slot_r.y, 5.0f32, 5.0f32)
+    let hov: bool = pt_in(mx, my, dr)
+    let inter: marrow.Interaction = marrow.Ui.sense_ex(id, .Toggle, "visibility", if visible { 1.0f32 } else { 0.0f32 }, visible, true, dr)
+    // Outer 1px black outline + inner 3x3 beveled pip.
+    ui_fill(dr, if hov { 0xFFFF_FFFFu32 } else { 0x101014FFu32 })
+    let inner: marrow.Rect = marrow.rect(dr.x + 1.0f32, dr.y + 1.0f32, 3.0f32, 3.0f32)
+    if visible {
+        ui_fill(inner, if hov { 0x76F076FFu32 } else { 0x4EC44EFFu32 })
+        ui_fill(marrow.rect(dr.x + 1.0f32, dr.y + 1.0f32, 2.0f32, 1.0f32), 0xB8FFB8FFu32)
+    } else {
+        ui_fill(inner, if hov { 0x6E6E78FFu32 } else { 0x3A3C42FFu32 })
+        ui_fill(marrow.rect(dr.x + 1.0f32, dr.y + 1.0f32, 1.0f32, 1.0f32), 0x222428FFu32)
+    }
+    (inter.clicked, hov)
+}
+
+/// Draws a chunky beveled icon button using `kit_vanilla.mc_button_sdk` + centered sprite.
+/// Returns `(clicked, hovered)`.
+priv fn draw_icon_btn(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    r: marrow.Rect,
+    spr_idle: str,
+    spr_hov: str,
+    spr_w: f32,
+    spr_h: f32,
+    active_ring: bool,
+    mx: f32,
+    my: f32,
+) -> (bool, bool) needs { marrow.Ui } {
+    let hov: bool = pt_in(mx, my, r)
+    let clicked: bool = kit_vanilla.mc_button_sdk(th, id, "", true, r)
+    if active_ring {
+        ui_border_1px(marrow.rect(r.x + 1.0f32, r.y + 1.0f32, r.w - 2.0f32, r.h - 2.0f32), COLOR_GROUP_ACTIVE)
+    }
+    let ix: f32 = snap(r.x + (r.w - spr_w) * 0.5f32)
+    let iy: f32 = snap(r.y + (r.h - spr_h) * 0.5f32)
+    let path: str = if hov || active_ring { spr_hov } else { spr_idle }
+    let _ = ui_draw_vfs_sprite(path, spr_w, spr_h, marrow.rect(ix, iy, spr_w, spr_h), COLOR_WHITE)
+    (clicked, hov)
+}
+
+/// Draws a crisp integer-pixel Bresenham-style line between `(x0, y0)` and `(x1, y1)`.
+priv fn draw_pixel_line(x0: f32, y0: f32, x1: f32, y1: f32, rgba: u32) needs { marrow.Ui } {
+    let dx: f32 = x1 - x0
+    let dy: f32 = y1 - y0
+    let adx: f32 = if dx < 0.0f32 { 0.0f32 - dx } else { dx }
+    let ady: f32 = if dy < 0.0f32 { 0.0f32 - dy } else { dy }
+    let steps_f: f32 = if adx > ady { adx } else { ady }
+    if steps_f < 1.0f32 { return }
+    let steps: u32 = if steps_f > 240.0f32 { 240u32 } else { steps_f.to_u32() }
+    let i: u32 = 0u32
+    while i <= steps {
+        let t: f32 = i.to_f32() / steps.to_f32()
+        let px: f32 = snap(x0 + dx * t)
+        let py: f32 = snap(y0 + dy * t)
+        ui_fill(marrow.rect(px, py, 1.0f32, 1.0f32), rgba)
+        i += 2u32
+    }
+}
+
+/// Maps a slot hash to a normalized `(u, v)` anchor inside the entity preview well for `hoveredOptions.line`.
+@budget(max_heap_allocs: 0)
+priv fn preview_anchor_uv(slot_hash: u64) -> (f32, f32) {
+    if slot_hash == prim.id_hash_full(SLOT_HAT) { (0.5f32, 0.20f32) }
+    else if slot_hash == prim.id_hash_full(SLOT_FACE) { (0.5f32, 0.28f32) }
+    else if slot_hash == prim.id_hash_full(SLOT_NECKLACE) { (0.5f32, 0.36f32) }
+    else if slot_hash == prim.id_hash_full(SLOT_CAPE) || slot_hash == prim.id_hash_full(SLOT_BACK) { (0.5f32, 0.44f32) }
+    else if slot_hash == prim.id_hash_full(SLOT_WRIST) || slot_hash == prim.id_hash_full(SLOT_HAND) || slot_hash == prim.id_hash_full(SLOT_RING) { (0.34f32, 0.54f32) }
+    else if slot_hash == prim.id_hash_full(SLOT_BELT) { (0.5f32, 0.56f32) }
+    else if slot_hash == prim.id_hash_full(SLOT_ANKLET) { (0.45f32, 0.78f32) }
+    else if slot_hash == prim.id_hash_full(SLOT_SHOES) { (0.5f32, 0.85f32) }
+    else { (0.58f32, 0.56f32) }
+}
+
+priv struct PendingTooltip {
+    pub active: bool
+    pub title: str
+    pub lines: Vec<str>
+}
+
+priv fn tip_none() -> PendingTooltip {
+    PendingTooltip { active: false, title: "", lines: [] }
+}
+
+priv fn tip_set(mut tip: PendingTooltip, title: str, move lines: Vec<str>) {
+    tip.active = true
+    tip.title = title.clone()
+    tip.lines = move lines
+}
+
+/// Renders the full native `AccessoriesScreen` v2 and queues `C2sPacket`s into `ui.outbox`.
+pub fn render_accessories_screen(
+    mut ui: ClientScreenState,
+    mut cfg: Config,
+    mut opts: PlayerOptions,
+    content_opts: ContentOptions,
+    reg: SlotRegistry,
+    holder: EntityHolder,
+    player_inv: [AccessoryStack],
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    cat: ItemCatalog,
+    labels: Labels,
+    is_creative: bool,
+    target_label: str,
+    mx: f32,
+    my: f32,
+    mouse_buttons: u32,
+) needs { marrow.Ui, marrow.Assets, marrow.Data } {
+    let (vw, vh) = marrow.Ui.viewport()
+    if vw < 160.0f32 || vh < 140.0f32 { return }
+
+    let dark: bool = cfg.screen.is_dark_mode
+    let th: kit_vanilla.VanillaTheme = if dark {
+        kit_vanilla.VanillaTheme.dark()
+    } else {
+        kit_vanilla.VanillaTheme.light()
+    }
+    let slot_dark_flag: u8 = if dark { marrow.SLOT_FLAG_DARK } else { 0u8 }
+
+    // Publish MarrowScreen menu metadata for Mouse Tweaks & ClientSort interop.
+    let meta_flags: u32 = if cfg.screen.allow_slot_scrolling {
+        marrow.MENU_SCREEN_FLAG_DISABLE_WHEEL
+    } else {
+        0u32
+    }
+    let carried_iv: marrow.ItemView = make_item_view(cat, ui.carried)
+    marrow.Ui.set_screen_menu_meta(meta_flags, marrow.item_view_clone(carried_iv))
+
+    // Dimmed full-screen backdrop.
+    marrow.Ui.push_layer(.Bg)
+    ui_fill(marrow.rect(0.0f32, 0.0f32, vw, vh), COLOR_BACKDROP)
+    marrow.Ui.pop_layer()
+
+    let visible: Vec<VisibleAccSlot> = collect_visible_slots(
+        reg, holder, opts, content_opts, cat.tagged_used_slots.view_of(),
+    )
+
+    // Compute integer-pixel layout geometry.
+    let gap: f32 = 3.0f32
+    let top_h: f32 = 24.0f32
+    let inv_w: f32 = 176.0f32
+    let inv_h: f32 = 90.0f32
+    let max_mid_h: f32 = snap(vh - top_h - inv_h - gap * 2.0f32 - 12.0f32)
+    let mid_rows: u32 = if max_mid_h >= 138.0f32 { 7u32 }
+        else if max_mid_h >= 120.0f32 { 6u32 }
+        else if max_mid_h >= 102.0f32 { 5u32 }
+        else { 4u32 }
+    let mid_h: f32 = (mid_rows * 18u32).to_f32() + 12.0f32
+    let total_h: f32 = top_h + gap + mid_h + gap + inv_h
+    let origin_y: f32 = snap((vh - total_h) * 0.5f32)
+    let top_y: f32 = if origin_y < 4.0f32 { 4.0f32 } else { origin_y }
+    let mid_y: f32 = top_y + top_h + gap
+    let inv_y: f32 = mid_y + mid_h + gap
+
+    let cols: u32 = opts.column_amount.to_u32()
+    let unit_w: f32 = if opts.side_by_side_slots { 36.0f32 } else { 18.0f32 }
+    let is_scroll: bool = opts.widget_type == WIDGET_SCROLLABLE
+    let sb_w: f32 = if is_scroll { 8.0f32 } else { 0.0f32 }
+    let sb_gap: f32 = if is_scroll { 2.0f32 } else { 0.0f32 }
+    let acc_grid_w: f32 = cols.to_f32() * unit_w
+    let acc_w: f32 = 6.0f32 + sb_w + sb_gap + acc_grid_w + 6.0f32
+
+    let preview_w: f32 = if opts.side_by_side_entity { 116.0f32 } else { 64.0f32 }
+    let ent_w: f32 = 6.0f32 + 18.0f32 + 4.0f32 + preview_w + 4.0f32 + 18.0f32 + 6.0f32
+
+    // Collect non-unique groups for filter bar (plus unique non-cosmetic-armor groups).
+    let filter_groups: Vec<u64> = []
+    let h_cos_grp: u64 = prim.id_hash_full(COSMETIC_NS)
+    for gi in 0u64..reg.groups.len() {
+        if reg.groups[gi].name_hash == h_cos_grp { continue }
+        if reg.groups[gi].name == GROUP_UNSORTED && reg.groups[gi].slots.is_empty() { continue }
+        filter_groups.push(gi)
+    }
+    let show_gf: bool = opts.show_group_filter && !filter_groups.is_empty()
+    let gf_w: f32 = if show_gf { 28.0f32 } else { 0.0f32 }
+    let show_settings: bool = opts.advanced_settings
+    let set_w: f32 = if show_settings { 148.0f32 } else { 0.0f32 }
+
+    let side_total_w: f32 = if show_gf && show_settings {
+        gf_w + gap + set_w
+    } else if show_gf {
+        gf_w
+    } else if show_settings {
+        set_w
+    } else {
+        0.0f32
+    }
+
+    let acc_left: bool = opts.main_widget_position
+    let side_left: bool = if opts.side_widget_position { acc_left } else { !acc_left }
+
+    let left_w: f32 = (if acc_left { acc_w + gap } else { 0.0f32 })
+        + (if side_left && side_total_w > 0.0f32 { side_total_w + gap } else { 0.0f32 })
+    let right_w: f32 = (if !acc_left { acc_w + gap } else { 0.0f32 })
+        + (if !side_left && side_total_w > 0.0f32 { side_total_w + gap } else { 0.0f32 })
+
+    let ent_x: f32 = if opts.entity_centered {
+        snap((vw - ent_w) * 0.5f32)
+    } else {
+        snap((vw - (left_w + ent_w + right_w)) * 0.5f32 + left_w)
+    }
+    // Keep entire middle row inside viewport horizontally.
+    if ent_x - left_w < 4.0f32 {
+        ent_x = 4.0f32 + left_w
+    }
+    if ent_x + ent_w + right_w > vw - 4.0f32 {
+        ent_x = snap(vw - 4.0f32 - right_w - ent_w)
+        if ent_x < 4.0f32 { ent_x = 4.0f32 }
+    }
+
+    let acc_x: f32 = if acc_left { ent_x - gap - acc_w } else { ent_x + ent_w + gap }
+    let side_x: f32 = if side_left {
+        if acc_left { acc_x - gap - side_total_w } else { ent_x - gap - side_total_w }
+    } else {
+        if !acc_left { acc_x + acc_w + gap } else { ent_x + ent_w + gap }
+    }
+
+    let show_craft: bool = opts.show_crafting_grid || cfg.screen.always_show_crafting_grid
+    let craft_w: f32 = 52.0f32
+    let inv_x: f32 = snap(ent_x + (ent_w - inv_w) * 0.5f32)
+    if inv_x < 4.0f32 { inv_x = 4.0f32 }
+    if inv_x + inv_w > vw - 4.0f32 { inv_x = snap(vw - 4.0f32 - inv_w) }
+
+    // Keep the tall settings drawer strictly clear of the bottom inventory panel.
+    let gf_x: f32 = if side_left && show_settings { side_x + set_w + gap } else { side_x }
+    let set_x: f32 = if side_left {
+        let raw_sx: f32 = side_x
+        if raw_sx + set_w + gap > inv_x && inv_x - gap - set_w >= 4.0f32 { inv_x - gap - set_w } else { raw_sx }
+    } else {
+        let raw_sx: f32 = if show_gf { side_x + gf_w + gap } else { side_x }
+        if raw_sx < inv_x + inv_w + gap && inv_x + inv_w + gap + set_w <= vw - 4.0f32 { inv_x + inv_w + gap } else { raw_sx }
+    }
+    let set_clears_inv: bool = !show_settings || (set_x + set_w <= inv_x - gap) || (set_x >= inv_x + inv_w + gap)
+    let set_h: f32 = if set_clears_inv { mid_h + gap + inv_h } else { mid_h }
+
+    // Place the 2x2 crafting grid on the side of the inventory opposite the tall settings drawer.
+    let right_blocked: bool = show_settings && !side_left && set_clears_inv
+    let left_blocked: bool = show_settings && side_left && set_clears_inv
+    let craft_x: f32 = if !right_blocked && inv_x + inv_w + gap + craft_w <= vw - 4.0f32 {
+        inv_x + inv_w + gap
+    } else if !left_blocked && inv_x - gap - craft_w >= 4.0f32 {
+        inv_x - gap - craft_w
+    } else if show_settings && !side_left && set_x + set_w + gap + craft_w <= vw - 4.0f32 {
+        set_x + set_w + gap
+    } else {
+        inv_x - gap - craft_w
+    }
+
+    // Top toggle bar centered above entity panel.
+    let btn_count: u32 = if cfg.screen.always_show_crafting_grid { 3u32 } else { 4u32 }
+    let top_w: f32 = 8.0f32 + btn_count.to_f32() * 18.0f32 + (btn_count - 1u32).to_f32() * 2.0f32
+    let top_x: f32 = snap(ent_x + (ent_w - top_w) * 0.5f32)
+
+    let top_r: marrow.Rect = marrow.rect(top_x, top_y, top_w, top_h)
+    let acc_r: marrow.Rect = marrow.rect(acc_x, mid_y, acc_w, mid_h)
+    let ent_r: marrow.Rect = marrow.rect(ent_x, mid_y, ent_w, mid_h)
+    let inv_r: marrow.Rect = marrow.rect(inv_x, inv_y, inv_w, inv_h)
+    let craft_r: marrow.Rect = if show_craft { marrow.rect(craft_x, inv_y, craft_w, inv_h) } else { marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let gf_r: marrow.Rect = if show_gf { marrow.rect(gf_x, mid_y, gf_w, mid_h) } else { marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let set_r: marrow.Rect = if show_settings { marrow.rect(set_x, mid_y, set_w, set_h) } else { marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+
+    // Publish JEI exclusion rectangles for every visible panel.
+    marrow.Ui.r#region("accessories.panel.top", top_r, true)
+    marrow.Ui.r#region("accessories.panel.slots", acc_r, true)
+    marrow.Ui.r#region("accessories.panel.entity", ent_r, true)
+    marrow.Ui.r#region("accessories.panel.inv", inv_r, true)
+    if show_craft { marrow.Ui.r#region("accessories.panel.craft", craft_r, true) }
+    if show_gf { marrow.Ui.r#region("accessories.panel.groups", gf_r, true) }
+    if show_settings { marrow.Ui.r#region("accessories.panel.settings", set_r, true) }
+
+    let tip: PendingTooltip = tip_none()
+    let opts_changed: bool = false
+    let prev_hov_group: u64 = ui.hovered_group_hash
+    ui.hovered_group_hash = 0u64
+    ui.hovered_slot_hash = 0u64
+    let hovered_slot_center: Option<(f32, f32, u64)> = .None
+
+    // -----------------------------------------------------------------------
+    // 1. Top toggle bar
+    // -----------------------------------------------------------------------
+    kit_vanilla.container_panel_sdk(th, "acc.top", "", top_r)
+    let bx: f32 = top_r.x + 4.0f32
+    let by: f32 = top_r.y + 3.0f32
+    let (cos_clk, cos_hov) = draw_icon_btn(
+        th, "acc.btn.cosmetic", marrow.rect(bx, by, 18.0f32, 18.0f32),
+        if opts.show_cosmetic_slots { SPR_CHARM } else { SPR_COSMETIC },
+        if opts.show_cosmetic_slots { SPR_CHARM_HOV } else { SPR_COSMETIC_HOV },
+        14.0f32, 14.0f32, opts.show_cosmetic_slots, mx, my,
+    )
+    if cos_clk {
+        opts.show_cosmetic_slots = !opts.show_cosmetic_slots
+        opts_changed = true
+    }
+    if cos_hov {
+        tip_set(mut tip, if opts.show_cosmetic_slots { labels.show_accessories } else { labels.show_cosmetics }, [])
+    }
+    bx += 20.0f32
+
+    let un_r: marrow.Rect = marrow.rect(bx, by, 18.0f32, 18.0f32)
+    let un_hov: bool = pt_in(mx, my, un_r)
+    let un_clk: bool = kit_vanilla.mc_button_sdk(th, "acc.btn.unused", "", true, un_r)
+    if opts.show_unused_slots {
+        ui_border_1px(marrow.rect(un_r.x + 1.0f32, un_r.y + 1.0f32, 16.0f32, 16.0f32), COLOR_GROUP_ACTIVE)
+    }
+    let un_tint: u32 = if opts.show_unused_slots && !dark { 0x2F333AFFu32 } else { COLOR_WHITE }
+    let _ = ui_draw_vfs_sprite(
+        if opts.show_unused_slots { SPR_UNUSED_SHOWN } else { SPR_UNUSED_HIDDEN },
+        12.0f32, 12.0f32, marrow.rect(un_r.x + 3.0f32, un_r.y + 3.0f32, 12.0f32, 12.0f32), un_tint,
+    )
+    if un_clk {
+        opts.show_unused_slots = !opts.show_unused_slots
+        cfg.screen.show_unused_slots = opts.show_unused_slots
+        ui.config_dirty = true
+        opts_changed = true
+    }
+    if un_hov {
+        tip_set(mut tip, if opts.show_unused_slots { labels.hide_unused } else { labels.show_unused }, [])
+    }
+    bx += 20.0f32
+
+    if !cfg.screen.always_show_crafting_grid {
+        let (cr_clk, cr_hov) = draw_icon_btn(
+            th, "acc.btn.craft", marrow.rect(bx, by, 18.0f32, 18.0f32),
+            SPR_CRAFT, SPR_CRAFT_HOV, 14.0f32, 14.0f32, opts.show_crafting_grid, mx, my,
+        )
+        if cr_clk {
+            opts.show_crafting_grid = !opts.show_crafting_grid
+            opts_changed = true
+        }
+        if cr_hov {
+            tip_set(mut tip, if opts.show_crafting_grid { labels.hide_crafting } else { labels.show_crafting }, [])
+        }
+        bx += 20.0f32
+    }
+
+    let (st_clk, st_hov) = draw_icon_btn(
+        th, "acc.btn.settings", marrow.rect(bx, by, 18.0f32, 18.0f32),
+        SPR_SETTINGS, SPR_SETTINGS_HOV, 14.0f32, 14.0f32, opts.advanced_settings, mx, my,
+    )
+    if st_clk {
+        opts.advanced_settings = !opts.advanced_settings
+        opts_changed = true
+    }
+    if st_hov {
+        tip_set(mut tip, if opts.advanced_settings { labels.hide_settings } else { labels.show_settings }, [])
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Accessories slot panel (scrollable or paginated)
+    // -----------------------------------------------------------------------
+    kit_vanilla.container_panel_sdk(th, "acc.slots", "", acc_r)
+    let total_units: u32 = visible.len().to_u32()
+    let total_rows: u32 = if total_units == 0u32 { 0u32 } else { (total_units + cols - 1u32) / cols }
+    let grid_x: f32 = acc_r.x + 6.0f32 + sb_w + sb_gap
+    let grid_y: f32 = acc_r.y + 6.0f32
+
+    if is_scroll {
+        let view_h: f32 = (mid_rows * 18u32).to_f32()
+        let content_h: f32 = (total_rows * 18u32).to_f32()
+        let grid_area: marrow.Rect = marrow.rect(grid_x, grid_y, acc_grid_w, view_h)
+        let scroll_y: f32 = if cfg.screen.allow_slot_scrolling {
+            marrow.Ui.scroll_offset("acc.slots.scroll", acc_r, content_h, view_h, 18.0f32)
+        } else {
+            marrow.Ui.scroll_offset("acc.slots.scroll", marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), content_h, view_h, 18.0f32)
+        }
+        let track_r: marrow.Rect = marrow.rect(acc_r.x + 6.0f32, grid_y, sb_w, view_h)
+        let new_sy: f32 = kit_vanilla.mc_scrollbar_sdk(th, "acc.slots.sb", track_r, view_h, content_h, scroll_y)
+        if new_sy != scroll_y {
+            marrow.Ui.set_scroll_offset("acc.slots.scroll", new_sy)
+        }
+        let start_row: u32 = (snap(new_sy / 18.0f32)).to_u32()
+        // Recessed background behind slot grid.
+        let _ = kit_vanilla.mc_list_well_sdk(th, "acc.slots.well", grid_area)
+        let r_off: u32 = 0u32
+        while r_off < mid_rows {
+            let row: u32 = start_row + r_off
+            let c_off: u32 = 0u32
+            while c_off < cols {
+                let u_idx: u32 = row * cols + c_off
+                if u_idx < total_units {
+                    let vs: VisibleAccSlot = visible[u_idx.to_u64()]
+                    let sx: f32 = grid_x + c_off.to_f32() * unit_w
+                    let sy: f32 = grid_y + r_off.to_f32() * 18.0f32
+                    let hc: Option<(f32, f32, u64)> = draw_acc_unit(
+                        th, mut ui, cfg, opts, content_opts, reg, holder, vt, comps, cat, labels,
+                        is_creative, slot_dark_flag, dark, vs, sx, sy, mx, my, mut tip,
+                    )
+                    if hc.is_some() { hovered_slot_center = hc }
+                }
+                c_off += 1u32
+            }
+            r_off += 1u32
+        }
+    } else {
+        // Paginated layout: reserve bottom 16px for `< p/n >` controls.
+        let page_rows: u32 = if mid_rows > 1u32 { mid_rows - 1u32 } else { 1u32 }
+        let per_page: u32 = page_rows * cols
+        let page_count: u32 = if total_units == 0u32 { 1u32 } else { (total_units + per_page - 1u32) / per_page }
+        if ui.page >= page_count { ui.page = page_count - 1u32 }
+        let view_h: f32 = (page_rows * 18u32).to_f32()
+        let _ = kit_vanilla.mc_list_well_sdk(th, "acc.slots.well", marrow.rect(grid_x, grid_y, acc_grid_w, view_h))
+        let base: u32 = ui.page * per_page
+        for k in 0u32..per_page {
+            let u_idx: u32 = base + k
+            if u_idx >= total_units { break }
+            let vs: VisibleAccSlot = visible[u_idx.to_u64()]
+            let sx: f32 = grid_x + (k % cols).to_f32() * unit_w
+            let sy: f32 = grid_y + (k / cols).to_f32() * 18.0f32
+            let hc: Option<(f32, f32, u64)> = draw_acc_unit(
+                th, mut ui, cfg, opts, content_opts, reg, holder, vt, comps, cat, labels,
+                is_creative, slot_dark_flag, dark, vs, sx, sy, mx, my, mut tip,
+            )
+            if hc.is_some() { hovered_slot_center = hc }
+        }
+        let nav_y: f32 = grid_y + view_h + 2.0f32
+        if kit_vanilla.mc_button_sdk(th, "acc.page.prev", "<", ui.page > 0u32, marrow.rect(grid_x, nav_y, 14.0f32, 14.0f32)) {
+            if ui.page > 0u32 { ui.page -= 1u32 }
+        }
+        if kit_vanilla.mc_button_sdk(th, "acc.page.next", ">", ui.page + 1u32 < page_count, marrow.rect(grid_x + acc_grid_w - 14.0f32, nav_y, 14.0f32, 14.0f32)) {
+            if ui.page + 1u32 < page_count { ui.page += 1u32 }
+        }
+        let ptxt: str = "${ui.page + 1u32}/$page_count"
+        let ptw: f32 = marrow.Ui.measure_text(ptxt, 0u8, 1.0f32, 0u8)
+        kit_vanilla.mc_label_sdk(th, "acc.page.lbl", ptxt, snap(grid_x + (acc_grid_w - ptw) * 0.5f32), nav_y + 3.0f32)
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Center entity preview, armor, cosmetic armor, and offhand panel
+    // -----------------------------------------------------------------------
+    kit_vanilla.container_panel_sdk(th, "acc.entity", "", ent_r)
+    let armor_x: f32 = ent_r.x + 6.0f32
+    let armor_y: f32 = snap(ent_r.y + 6.0f32 + (mid_h - 12.0f32 - 72.0f32) * 0.5f32)
+    let prev_x: f32 = armor_x + 18.0f32 + 4.0f32
+    let prev_y: f32 = ent_r.y + 6.0f32
+    let prev_h: f32 = mid_h - 12.0f32
+    let prev_r: marrow.Rect = marrow.rect(prev_x, prev_y, preview_w, prev_h)
+    let cos_x: f32 = prev_x + preview_w + 4.0f32
+
+    // Recessed dark entity preview well (awaits `Ui.entity` in `GAP-TOP-02`; never fakes a 2D mockup).
+    let inner_prev: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "acc.entity.well", prev_r)
+    ui_fill(inner_prev, COLOR_PREVIEW_BG)
+    if opts.side_by_side_entity {
+        let mid_div: f32 = snap(inner_prev.x + inner_prev.w * 0.5f32)
+        ui_fill(marrow.rect(mid_div, inner_prev.y, 1.0f32, inner_prev.h), 0x262830FFu32)
+    }
+    // Subtle target label at bottom of the preview well.
+    if !target_label.is_empty() {
+        let lw: f32 = marrow.Ui.measure_text(target_label, 0u8, 1.0f32, 0u8)
+        if lw + 4.0f32 <= inner_prev.w {
+            marrow.Ui.glyph_run(
+                "acc.entity.name",
+                target_label,
+                snap(inner_prev.x + (inner_prev.w - lw) * 0.5f32),
+                inner_prev.y + inner_prev.h - 11.0f32,
+                0u8,
+                1.0f32,
+                0x80848EFFu32,
+                marrow.GLYPH_FLAG_SHADOW,
+            )
+        }
+    }
+
+    // Back button (10x10) in top-right of the preview well (matching upstream).
+    let back_r: marrow.Rect = marrow.rect(inner_prev.x + inner_prev.w - 12.0f32, inner_prev.y + 2.0f32, 10.0f32, 10.0f32)
+    let back_hov: bool = pt_in(mx, my, back_r)
+    let back_int: marrow.Interaction = marrow.Ui.sense("acc.btn.back", .Button, labels.back_screen, back_r)
+    let _ = ui_draw_vfs_sprite(if back_hov { SPR_BACK_HOV } else { SPR_BACK }, 10.0f32, 10.0f32, back_r, COLOR_WHITE)
+    if back_int.clicked {
+        ui.want_close = true
+    }
+    if back_hov {
+        tip_set(mut tip, labels.back_screen, [])
+    }
+
+    // Manual drag rotation (or mouse-follow) state ready for `Ui.entity`.
+    let lmb_down: bool = (mouse_buttons & 1u32) != 0u32
+    let lmb_prev: bool = (ui.prev_mouse_buttons & 1u32) != 0u32
+    if cfg.screen.entity_looks_at_mouse_cursor {
+        let cx: f32 = inner_prev.x + inner_prev.w * 0.5f32
+        let cy: f32 = inner_prev.y + inner_prev.h * 0.35f32
+        ui.preview_yaw = (cx - mx) * 0.35f32
+        ui.preview_pitch = (cy - my) * 0.25f32
+    } else {
+        if lmb_down && !lmb_prev && pt_in(mx, my, inner_prev) && !back_hov {
+            ui.dragging_preview = true
+            ui.drag_last_x = mx
+            ui.drag_last_y = my
+        } else if !lmb_down {
+            ui.dragging_preview = false
+        } else if ui.dragging_preview {
+            ui.preview_yaw = ui.preview_yaw + (mx - ui.drag_last_x) * 1.5f32
+            let np: f32 = ui.preview_pitch + (my - ui.drag_last_y) * 1.0f32
+            ui.preview_pitch = if np < -60.0f32 { -60.0f32 } else if np > 60.0f32 { 60.0f32 } else { np }
+            ui.drag_last_x = mx
+            ui.drag_last_y = my
+        }
+    }
+
+    // Left column: 4 vanilla armor slots (Head 39, Chest 38, Legs 37, Feet 36) when viewing self.
+    let armor_slots: [u16; 4] = [INV_SLOT_HEAD, INV_SLOT_CHEST, INV_SLOT_LEGS, INV_SLOT_FEET]
+    let armor_icons: [str; 4] = [
+        "minecraft:container/slot/helmet",
+        "minecraft:container/slot/chestplate",
+        "minecraft:container/slot/leggings",
+        "minecraft:container/slot/boots",
+    ]
+    let armor_labels: [str; 4] = ["Helmet", "Chestplate", "Leggings", "Boots"]
+    if ui.is_self && player_inv.len() >= PLAYER_INV_SLOTS {
+        for ai in 0u64..4u64 {
+            let isl: u16 = armor_slots[ai]
+            let sr: marrow.Rect = marrow.rect(armor_x, armor_y + ai.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+            let st: AccessoryStack = player_inv[isl.to_u64()]
+            let iv: marrow.ItemView = make_item_view(cat, st)
+            let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "acc.armor.$ai", iv, slot_dark_flag, sr)
+            if stack_is_empty(st) {
+                draw_vanilla_slot_icon(armor_icons[ai], sr, dark)
+            }
+            if cfg.screen.show_slot_darkening_effect && !stack_is_empty(ui.carried) && !can_place_vanilla_armor(isl, ui.carried) {
+                ui_fill(marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, 16.0f32, 16.0f32), COLOR_DARKEN_INVALID)
+            }
+            if click_kind_from_slot_action(act) is .Some(ck) {
+                ui.outbox.push(.SlotClick { screen_rev: ui.screen_rev, target: .PlayerInv { slot: isl }, kind: ck })
+            }
+            if pt_in(mx, my, sr) {
+                if stack_is_empty(st) {
+                    tip_set(mut tip, armor_labels[ai], [])
+                } else {
+                    let lines: Vec<str> = build_item_tip_lines(st, "", false, labels, cfg.screen)
+                    tip_set(mut tip, item_catalog_display_name(cat, st), move lines)
+                }
+            }
+        }
+    }
+
+    // Right column: 4 cosmetic armor slots (`accessories_cosmetics:{head,chest,legs,feet}`) + offhand at bottom.
+    let cos_names: [str; 4] = [SLOT_COSMETIC_HEAD, SLOT_COSMETIC_CHEST, SLOT_COSMETIC_LEGS, SLOT_COSMETIC_FEET]
+    let cos_y0: f32 = ent_r.y + 6.0f32 + 4.0f32
+    for ai in 0u64..4u64 {
+        let sh: u64 = prim.id_hash_full(cos_names[ai])
+        if registry_find_slot(reg, sh) is .Some(ri) {
+            if holder_find_container(holder, sh) is .Some(ci) {
+                if holder.containers[ci].cosmetics.len() > 0u64 {
+                    let sr: marrow.Rect = marrow.rect(cos_x, cos_y0 + ai.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+                    let _ = draw_single_acc_slot(
+                        th, mut ui, cfg, content_opts, reg.slots[ri], holder, ci, 0u32, true, true,
+                        vt, comps, cat, labels, is_creative, slot_dark_flag, dark, sr, mx, my, mut tip,
+                    )
+                }
+            }
+        }
+    }
+    // Offhand slot (40) anchored at bottom-right of entity panel.
+    if ui.is_self && player_inv.len() >= PLAYER_INV_SLOTS {
+        let off_r: marrow.Rect = marrow.rect(cos_x, ent_r.y + mid_h - 6.0f32 - 18.0f32, 18.0f32, 18.0f32)
+        let st: AccessoryStack = player_inv[INV_SLOT_OFFHAND.to_u64()]
+        let iv: marrow.ItemView = make_item_view(cat, st)
+        let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "acc.offhand", iv, slot_dark_flag, off_r)
+        if stack_is_empty(st) {
+            draw_vanilla_slot_icon("minecraft:container/slot/shield", off_r, dark)
+        }
+        if click_kind_from_slot_action(act) is .Some(ck) {
+            ui.outbox.push(.SlotClick { screen_rev: ui.screen_rev, target: .PlayerInv { slot: INV_SLOT_OFFHAND }, kind: ck })
+        }
+        if pt_in(mx, my, off_r) {
+            if stack_is_empty(st) {
+                tip_set(mut tip, "Offhand", [])
+            } else {
+                let lines: Vec<str> = build_item_tip_lines(st, "", false, labels, cfg.screen)
+                tip_set(mut tip, item_catalog_display_name(cat, st), move lines)
+            }
+        }
+    }
+
+    // Optional hover connector line and `clickbait.png` overlay inside preview well.
+    if hovered_slot_center is .Some((hx, hy, hsh)) {
+        let (au, av) = preview_anchor_uv(hsh)
+        let ax: f32 = snap(inner_prev.x + inner_prev.w * au)
+        let ay: f32 = snap(inner_prev.y + inner_prev.h * av)
+        if cfg.screen.hovered.line {
+            draw_pixel_line(hx, hy, ax, ay, 0xFFD966CCu32)
+            ui_fill(marrow.rect(ax - 1.0f32, ay - 1.0f32, 3.0f32, 3.0f32), 0xFFD966FFu32)
+        }
+        if cfg.screen.hovered.clickbait {
+            let _ = ui_draw_vfs_sprite(SPR_CLICKBAIT, 512.0f32, 512.0f32, marrow.rect(ax - 16.0f32, ay - 16.0f32, 32.0f32, 32.0f32), COLOR_WHITE)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Group filter sidebar
+    // -----------------------------------------------------------------------
+    if show_gf {
+        kit_vanilla.container_panel_sdk(th, "acc.groups", "", gf_r)
+        let gx: f32 = gf_r.x + 6.0f32
+        let gy: f32 = gf_r.y + 6.0f32
+        let max_gy: f32 = gf_r.y + gf_r.h - 6.0f32 - 18.0f32
+        for fi in 0u64..filter_groups.len() {
+            if gy + 16.0f32 > max_gy { break }
+            let gi: u64 = filter_groups[fi]
+            let gh: u64 = reg.groups[gi].name_hash
+            let br: marrow.Rect = marrow.rect(gx, gy, 16.0f32, 16.0f32)
+            let selected: bool = player_options_has_group(opts, gh)
+            let linked: bool = prev_hov_group == gh || ui.hovered_group_hash == gh
+            let hov: bool = pt_in(mx, my, br)
+            if kit_vanilla.mc_button_sdk(th, "acc.grp.$fi", "", true, br) {
+                player_options_toggle_group(mut opts, gh)
+                ui.page = 0u32
+                opts_changed = true
+            }
+            if selected {
+                ui_border_1px(marrow.rect(br.x + 1.0f32, br.y + 1.0f32, 14.0f32, 14.0f32), COLOR_GROUP_ACTIVE)
+            } else if linked {
+                ui_border_1px(marrow.rect(br.x + 1.0f32, br.y + 1.0f32, 14.0f32, 14.0f32), COLOR_GROUP_HOVER_LINK)
+            }
+            let _ = marrow.Ui.sprite(
+                reg.groups[gi].icon_vfs_hash,
+                marrow.rect(0.0f32, 0.0f32, 8.0f32, 8.0f32),
+                marrow.rect(br.x + 4.0f32, br.y + 4.0f32, 8.0f32, 8.0f32),
+                if dark { 0xE8EBF2FFu32 } else { COLOR_WHITE },
+            )
+            if hov {
+                let gname: str = labels_group_name(labels, gh, reg.groups[gi].name)
+                tip_set(mut tip, gname, [])
+            }
+            gy += 17.0f32
+        }
+        // Reset group filters button pinned to bottom of the group panel.
+        let rr: marrow.Rect = marrow.rect(gx, gf_r.y + gf_r.h - 22.0f32, 16.0f32, 16.0f32)
+        let (r_clk, r_hov) = draw_icon_btn(
+            th, "acc.grp.reset", rr, SPR_RESET, SPR_RESET_HOV, 14.0f32, 14.0f32, false, mx, my,
+        )
+        if r_clk && !opts.filtered_groups.is_empty() {
+            opts.filtered_groups.clear()
+            ui.page = 0u32
+            opts_changed = true
+        }
+        if r_hov {
+            tip_set(mut tip, labels.reset_groups, [])
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Inline advanced screen-options drawer (`AccessoriesScreenSettingsLayout`)
+    // -----------------------------------------------------------------------
+    if show_settings {
+        let sc: bool = draw_settings_drawer(th, set_r, mut ui, mut cfg, mut opts, labels)
+        if sc { opts_changed = true }
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Bottom player inventory panel (9x3 + 4px gap + 9x1 hotbar)
+    // -----------------------------------------------------------------------
+    kit_vanilla.container_panel_sdk(th, "acc.inv", "", inv_r)
+    if player_inv.len() >= 36u64 {
+        let pflags: u8 = slot_dark_flag | marrow.SLOT_FLAG_PLAYER_INV
+        for row in 0u64..3u64 {
+            for col in 0u64..9u64 {
+                let isl: u64 = 9u64 + row * 9u64 + col
+                let sr: marrow.Rect = marrow.rect(
+                    inv_r.x + 7.0f32 + col.to_f32() * 18.0f32,
+                    inv_r.y + 7.0f32 + row.to_f32() * 18.0f32,
+                    18.0f32,
+                    18.0f32,
+                )
+                let st: AccessoryStack = player_inv[isl]
+                let iv: marrow.ItemView = make_item_view(cat, st)
+                let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "acc.pinv.$isl", iv, pflags, sr)
+                if click_kind_from_slot_action(act) is .Some(ck) {
+                    ui.outbox.push(.SlotClick { screen_rev: ui.screen_rev, target: .PlayerInv { slot: isl.to_u16() }, kind: ck })
+                }
+                if pt_in(mx, my, sr) && !stack_is_empty(st) && stack_is_empty(ui.carried) {
+                    let lines: Vec<str> = build_item_tip_lines(st, "", false, labels, cfg.screen)
+                    tip_set(mut tip, item_catalog_display_name(cat, st), move lines)
+                }
+            }
+        }
+        let hb_y: f32 = inv_r.y + 7.0f32 + 54.0f32 + 4.0f32
+        for col in 0u64..9u64 {
+            let sr: marrow.Rect = marrow.rect(inv_r.x + 7.0f32 + col.to_f32() * 18.0f32, hb_y, 18.0f32, 18.0f32)
+            let st: AccessoryStack = player_inv[col]
+            let iv: marrow.ItemView = make_item_view(cat, st)
+            let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "acc.pinv.$col", iv, pflags, sr)
+            if click_kind_from_slot_action(act) is .Some(ck) {
+                ui.outbox.push(.SlotClick { screen_rev: ui.screen_rev, target: .PlayerInv { slot: col.to_u16() }, kind: ck })
+            }
+            if pt_in(mx, my, sr) && !stack_is_empty(st) && stack_is_empty(ui.carried) {
+                let lines: Vec<str> = build_item_tip_lines(st, "", false, labels, cfg.screen)
+                tip_set(mut tip, item_catalog_display_name(cat, st), move lines)
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Optional collapsible 2x2 crafting grid panel
+    // -----------------------------------------------------------------------
+    if show_craft {
+        kit_vanilla.container_panel_sdk(th, "acc.craft", "", craft_r)
+        let cx0: f32 = craft_r.x + 8.0f32
+        let cy0: f32 = craft_r.y + 10.0f32
+        for ci in 0u64..4u64 {
+            let sr: marrow.Rect = marrow.rect(
+                cx0 + (ci % 2u64).to_f32() * 18.0f32,
+                cy0 + (ci / 2u64).to_f32() * 18.0f32,
+                18.0f32,
+                18.0f32,
+            )
+            let iv: marrow.ItemView = make_item_view(cat, ui.craft[ci])
+            let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "acc.craft.$ci", iv, slot_dark_flag, sr)
+            if click_kind_from_slot_action(act) is .Some(ck) {
+                ui.outbox.push(.SlotClick { screen_rev: ui.screen_rev, target: .CraftInput { slot: ci.to_u8() }, kind: ck })
+            }
+        }
+        // Crisp pixel-art downward arrow + output slot (SLOT_FLAG_OUTPUT).
+        let arr_cx: f32 = snap(craft_r.x + craft_r.w * 0.5f32)
+        let arr_y: f32 = cy0 + 39.0f32
+        let arr_col: u32 = if dark { 0x8B909CFFu32 } else { 0x6E6E6EFFu32 }
+        ui_fill(marrow.rect(arr_cx - 1.0f32, arr_y, 2.0f32, 6.0f32), arr_col)
+        ui_fill(marrow.rect(arr_cx - 4.0f32, arr_y + 6.0f32, 8.0f32, 1.0f32), arr_col)
+        ui_fill(marrow.rect(arr_cx - 3.0f32, arr_y + 7.0f32, 6.0f32, 1.0f32), arr_col)
+        ui_fill(marrow.rect(arr_cx - 2.0f32, arr_y + 8.0f32, 4.0f32, 1.0f32), arr_col)
+        ui_fill(marrow.rect(arr_cx - 1.0f32, arr_y + 9.0f32, 2.0f32, 1.0f32), arr_col)
+        let out_r: marrow.Rect = marrow.rect(snap(craft_r.x + (craft_r.w - 18.0f32) * 0.5f32), cy0 + 52.0f32, 18.0f32, 18.0f32)
+        let oiv: marrow.ItemView = make_item_view(cat, ui.craft_out)
+        let _ = kit_vanilla.mc_slot_sdk(th, "acc.craft.out", oiv, slot_dark_flag | marrow.SLOT_FLAG_OUTPUT | marrow.SLOT_FLAG_READ_ONLY, out_r)
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. Backdrop click (drop carried stack when clicking outside all panels)
+    // -----------------------------------------------------------------------
+    let rmb_down: bool = (mouse_buttons & 2u32) != 0u32
+    let rmb_prev: bool = (ui.prev_mouse_buttons & 2u32) != 0u32
+    let inside_any: bool = pt_in(mx, my, top_r)
+        || pt_in(mx, my, acc_r)
+        || pt_in(mx, my, ent_r)
+        || pt_in(mx, my, inv_r)
+        || (show_craft && pt_in(mx, my, craft_r))
+        || (show_gf && pt_in(mx, my, gf_r))
+        || (show_settings && pt_in(mx, my, set_r))
+    if !inside_any && !stack_is_empty(ui.carried) {
+        if lmb_down && !lmb_prev {
+            ui.outbox.push(.SlotClick { screen_rev: ui.screen_rev, target: .Outside, kind: .Left })
+        } else if rmb_down && !rmb_prev {
+            ui.outbox.push(.SlotClick { screen_rev: ui.screen_rev, target: .Outside, kind: .Right })
+        }
+    }
+    ui.prev_mouse_buttons = mouse_buttons
+
+    // -----------------------------------------------------------------------
+    // 9. Carried cursor stack (UiLayer.Drag) and tooltip (UiLayer.Tooltip)
+    // -----------------------------------------------------------------------
+    if !stack_is_empty(ui.carried) {
+        marrow.Ui.push_layer(.Drag)
+        marrow.Ui.item("acc.carried", carried_iv, marrow.rect(snap(mx - 8.0f32), snap(my - 8.0f32), 16.0f32, 16.0f32))
+        marrow.Ui.pop_layer()
+    }
+    if tip.active && !tip.title.is_empty() {
+        kit_vanilla.mc_tooltip_themed_sdk(th, "acc.tip", tip.title, tip.lines.view_of())
+    }
+
+    if opts_changed {
+        player_options_sanitize(mut opts)
+        ui.outbox.push(.SyncOptions { options: player_options_clone(opts) })
+    }
+}
+
+priv fn draw_acc_unit(
+    th: kit_vanilla.VanillaTheme,
+    mut ui: ClientScreenState,
+    cfg: Config,
+    opts: PlayerOptions,
+    content_opts: ContentOptions,
+    reg: SlotRegistry,
+    holder: EntityHolder,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    cat: ItemCatalog,
+    labels: Labels,
+    is_creative: bool,
+    slot_dark_flag: u8,
+    dark: bool,
+    vs: VisibleAccSlot,
+    sx: f32,
+    sy: f32,
+    mx: f32,
+    my: f32,
+    mut tip: PendingTooltip,
+) -> Option<(f32, f32, u64)> needs { marrow.Ui, marrow.Assets, marrow.Data } {
+    let ri: u64 = vs.reg_idx.to_u64()
+    let ci: u64 = vs.cont_idx.to_u64()
+    if opts.side_by_side_slots {
+        let r0: marrow.Rect = marrow.rect(sx, sy, 18.0f32, 18.0f32)
+        let r1: marrow.Rect = marrow.rect(sx + 18.0f32, sy, 18.0f32, 18.0f32)
+        let h0: bool = draw_single_acc_slot(
+            th, mut ui, cfg, content_opts, reg.slots[ri], holder, ci, vs.slot_idx, false, false,
+            vt, comps, cat, labels, is_creative, slot_dark_flag, dark, r0, mx, my, mut tip,
+        )
+        let h1: bool = draw_single_acc_slot(
+            th, mut ui, cfg, content_opts, reg.slots[ri], holder, ci, vs.slot_idx, true, true,
+            vt, comps, cat, labels, is_creative, slot_dark_flag, dark, r1, mx, my, mut tip,
+        )
+        if h0 || h1 {
+            ui.hovered_group_hash = vs.group_hash
+            ui.hovered_slot_hash = vs.slot_hash
+            return .Some((sx + 9.0f32, sy + 9.0f32, vs.slot_hash))
+        }
+        return .None
+    }
+    let r: marrow.Rect = marrow.rect(sx, sy, 18.0f32, 18.0f32)
+    let h: bool = draw_single_acc_slot(
+        th, mut ui, cfg, content_opts, reg.slots[ri], holder, ci, vs.slot_idx,
+        opts.show_cosmetic_slots, true,
+        vt, comps, cat, labels, is_creative, slot_dark_flag, dark, r, mx, my, mut tip,
+    )
+    if h {
+        ui.hovered_group_hash = vs.group_hash
+        ui.hovered_slot_hash = vs.slot_hash
+        return .Some((sx + 9.0f32, sy + 9.0f32, vs.slot_hash))
+    }
+    .None
+}
+
+priv fn draw_single_acc_slot(
+    th: kit_vanilla.VanillaTheme,
+    mut ui: ClientScreenState,
+    cfg: Config,
+    content_opts: ContentOptions,
+    slot_type: SlotType,
+    holder: EntityHolder,
+    ci: u64,
+    slot_idx: u32,
+    is_cosmetic: bool,
+    show_dot: bool,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    cat: ItemCatalog,
+    labels: Labels,
+    is_creative: bool,
+    slot_dark_flag: u8,
+    dark: bool,
+    sr: marrow.Rect,
+    mx: f32,
+    my: f32,
+    mut tip: PendingTooltip,
+) -> bool needs { marrow.Ui, marrow.Assets, marrow.Data } {
+    let si: u64 = slot_idx.to_u64()
+    let st: AccessoryStack = if is_cosmetic {
+        holder.containers[ci].cosmetics[si]
+    } else {
+        holder.containers[ci].items[si]
+    }
+    let vis: bool = container_should_render(holder.containers[ci], si)
+    let dot_r: marrow.Rect = marrow.rect(sr.x + sr.w - 5.0f32, sr.y, 5.0f32, 5.0f32)
+    let over_dot: bool = show_dot && pt_in(mx, my, dot_r)
+
+    let ctag: str = if is_cosmetic { "c" } else { "n" }
+    let sid: str = "acc.s.${slot_type.name}.$slot_idx.$ctag"
+    let iv: marrow.ItemView = make_item_view(cat, st)
+    let flags: u8 = if over_dot { slot_dark_flag | marrow.SLOT_FLAG_READ_ONLY } else { slot_dark_flag }
+    let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, sid, iv, flags, sr)
+
+    if stack_is_empty(st) {
+        draw_empty_slot_icon(slot_type.icon_vfs_hash, slot_type.icon_id_hash, sr, dark)
+    }
+    if is_cosmetic {
+        ui_border_1px(marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, 16.0f32, 16.0f32), COLOR_COSMETIC_RIM)
+    }
+
+    // Slot darkening & validation check when carrying a stack.
+    let place_resp: ActionResponse = if !stack_is_empty(ui.carried) {
+        validate_slot_insert_live(slot_type, ui.carried, holder.entity_type_hash, content_opts, vt, comps)
+    } else {
+        ActionResponse { state: .Irrelevant, reason: .None }
+    }
+    if cfg.screen.show_slot_darkening_effect && !stack_is_empty(ui.carried) && place_resp.state != .Valid {
+        ui_fill(marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, 16.0f32, 16.0f32), COLOR_DARKEN_INVALID)
+    }
+
+    let dot_clicked: bool = false
+    if show_dot {
+        let did: str = "acc.v.${slot_type.name}.$slot_idx"
+        let (dc, dh) = draw_vis_dot(did, sr, vis, mx, my)
+        dot_clicked = dc
+        if dc {
+            ui.outbox.push(.CosmeticToggle {
+                screen_rev: ui.screen_rev
+                slot_hash: slot_type.name_hash
+                index: slot_idx
+            })
+        }
+        if dh {
+            tip_set(mut tip, if vis { labels.hide_accessory } else { labels.show_accessory }, [])
+        }
+    }
+
+    if !over_dot && !dot_clicked {
+        if click_kind_from_slot_action(act) is .Some(ck) {
+            ui.outbox.push(.SlotClick {
+                screen_rev: ui.screen_rev
+                target: .Accessory { slot_hash: slot_type.name_hash, index: slot_idx, cosmetic: is_cosmetic }
+                kind: ck
+            })
+        }
+    }
+
+    let hov: bool = pt_in(mx, my, sr) && !over_dot
+    if hov {
+        let sname: str = labels_slot_name(labels, slot_type.name_hash, slot_type.name)
+        let disp_slot: str = if is_cosmetic && !is_cosmetic_armor_slot_hash(slot_type.name_hash) {
+            "${labels.cosmetic_prefix}$sname"
+        } else {
+            sname.clone()
+        }
+        if !stack_is_empty(ui.carried) {
+            let lines: Vec<str> = []
+            if cfg.screen.equip_check_tooltip_type != .Disabled {
+                let adv: bool = cfg.screen.equip_check_tooltip_type == .Advanced || cfg.screen.equip_check_tooltip_type == .All
+                let msg: str = reason_message(place_resp.reason, adv)
+                if !msg.is_empty() {
+                    let prefix: str = if place_resp.state == .Valid { "§a" } else { "§c" }
+                    lines.push("$prefix$msg")
+                }
+            }
+            tip_set(mut tip, disp_slot, move lines)
+        } else if stack_is_empty(st) {
+            tip_set(mut tip, disp_slot, [])
+        } else {
+            let lines: Vec<str> = build_item_tip_lines(st, disp_slot, true, labels, cfg.screen)
+            let ur: ActionResponse = validate_slot_unequip(st, is_creative, is_cosmetic, vt)
+            if ur.state == .Invalid && cfg.screen.equip_check_tooltip_type != .Disabled {
+                lines.push("§c${reason_message(ur.reason, false)}")
+            }
+            tip_set(mut tip, item_catalog_display_name(cat, st), move lines)
+        }
+    }
+    hov
+}
+
+priv fn build_item_tip_lines(
+    st: AccessoryStack,
+    slot_label: str,
+    show_slot: bool,
+    labels: Labels,
+    sopts: ScreenOptions,
+) -> Vec<str> {
+    let lines: Vec<str> = []
+    if show_slot && sopts.show_equipped_stack_slot_type && !slot_label.is_empty() {
+        lines.push("§7${labels.equipped_in}§f$slot_label")
+    }
+    if stack_has_binding_curse(st) {
+        lines.push("§cCurse of Binding")
+    }
+    if stack_has_vanishing_curse(st) {
+        lines.push("§cCurse of Vanishing")
+    }
+    if st.max_damage > 0u32 && st.damage > 0u32 && st.damage <= st.max_damage {
+        let rem: u32 = st.max_damage - st.damage
+        lines.push("§7Durability: $rem / ${st.max_damage}")
+    }
+    if stack_is_meta_unresolved(st) {
+        lines.push("§eMetadata locked (GAP-ACC-08)")
+    }
+    lines
+}
+
+priv fn draw_settings_drawer(
+    th: kit_vanilla.VanillaTheme,
+    r: marrow.Rect,
+    mut ui: ClientScreenState,
+    mut cfg: Config,
+    mut opts: PlayerOptions,
+    labels: Labels,
+) -> bool needs { marrow.Ui } {
+    kit_vanilla.container_panel_sdk(th, "acc.set", "Screen Options", r)
+    let changed: bool = false
+    let well_r: marrow.Rect = marrow.rect(r.x + 6.0f32, r.y + 18.0f32, r.w - 12.0f32, r.h - 42.0f32)
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "acc.set.well", well_r)
+    let row_h: f32 = 17.0f32
+    let content_h: f32 = 12.0f32 * row_h + 4.0f32
+    let sy: f32 = marrow.Ui.scroll_offset("acc.set.scroll", inner, content_h, inner.h, 17.0f32)
+    let sb_r: marrow.Rect = marrow.rect(inner.x + inner.w - 7.0f32, inner.y + 1.0f32, 6.0f32, inner.h - 2.0f32)
+    let nsy: f32 = kit_vanilla.mc_scrollbar_sdk(th, "acc.set.sb", sb_r, inner.h, content_h, sy)
+    if nsy != sy { marrow.Ui.set_scroll_offset("acc.set.scroll", nsy) }
+
+    let clip_r: marrow.Rect = marrow.rect(inner.x + 1.0f32, inner.y + 1.0f32, inner.w - 9.0f32, inner.h - 2.0f32)
+    marrow.Ui.push_clip(clip_r)
+    let x: f32 = clip_r.x + 1.0f32
+    let w: f32 = clip_r.w - 2.0f32
+    let y: f32 = snap(clip_r.y + 1.0f32 - nsy)
+
+    let lo: f32 = player_options_min_cols(opts).to_f32()
+    let hi: f32 = player_options_max_cols(opts).to_f32()
+    let ncol_f: f32 = kit_vanilla.mc_slider_sdk(th, "acc.set.cols", "Cols: ${opts.column_amount}", opts.column_amount.to_f32(), lo, hi, 1.0f32, marrow.rect(x, y, w, 15.0f32))
+    let ncol: u8 = snap(ncol_f + 0.5f32).to_u8()
+    if ncol != opts.column_amount {
+        opts.column_amount = ncol
+        changed = true
+    }
+    y += row_h
+
+    let wt_lbl: str = if opts.widget_type == WIDGET_SCROLLABLE { "Mode: Scrollable" } else { "Mode: Paginated" }
+    if kit_vanilla.mc_button_sdk(th, "acc.set.wt", wt_lbl, true, marrow.rect(x, y, w, 15.0f32)) {
+        opts.widget_type = if opts.widget_type == WIDGET_SCROLLABLE { WIDGET_PAGINATED } else { WIDGET_SCROLLABLE }
+        ui.page = 0u32
+        changed = true
+    }
+    y += row_h
+
+    let nu: bool = kit_vanilla.mc_toggle_sdk(th, "acc.set.unused", "Unused Slots", opts.show_unused_slots, marrow.rect(x, y, w, 15.0f32))
+    if nu != opts.show_unused_slots {
+        opts.show_unused_slots = nu
+        cfg.screen.show_unused_slots = nu
+        ui.config_dirty = true
+        changed = true
+    }
+    y += row_h
+
+    let nsbs: bool = kit_vanilla.mc_toggle_sdk(th, "acc.set.sbs", "Side-by-Side", opts.side_by_side_slots, marrow.rect(x, y, w, 15.0f32))
+    if nsbs != opts.side_by_side_slots {
+        opts.side_by_side_slots = nsbs
+        changed = true
+    }
+    y += row_h
+
+    let nsbe: bool = kit_vanilla.mc_toggle_sdk(th, "acc.set.sbe", "Double Preview", opts.side_by_side_entity, marrow.rect(x, y, w, 15.0f32))
+    if nsbe != opts.side_by_side_entity {
+        opts.side_by_side_entity = nsbe
+        changed = true
+    }
+    y += row_h
+
+    let mp_lbl: str = if opts.main_widget_position { "Slots: Left" } else { "Slots: Right" }
+    if kit_vanilla.mc_button_sdk(th, "acc.set.mpos", mp_lbl, true, marrow.rect(x, y, w, 15.0f32)) {
+        opts.main_widget_position = !opts.main_widget_position
+        changed = true
+    }
+    y += row_h
+
+    let ngf: bool = kit_vanilla.mc_toggle_sdk(th, "acc.set.gf", "Group Filter", opts.show_group_filter, marrow.rect(x, y, w, 15.0f32))
+    if ngf != opts.show_group_filter {
+        opts.show_group_filter = ngf
+        changed = true
+    }
+    y += row_h
+
+    let sp_lbl: str = if opts.side_widget_position { "Side: Together" } else { "Side: Separate" }
+    if kit_vanilla.mc_button_sdk(th, "acc.set.spos", sp_lbl, true, marrow.rect(x, y, w, 15.0f32)) {
+        opts.side_widget_position = !opts.side_widget_position
+        changed = true
+    }
+    y += row_h
+
+    let nec: bool = kit_vanilla.mc_toggle_sdk(th, "acc.set.ec", "Center Entity", opts.entity_centered, marrow.rect(x, y, w, 15.0f32))
+    if nec != opts.entity_centered {
+        opts.entity_centered = nec
+        changed = true
+    }
+    y += row_h
+
+    let ndm: bool = kit_vanilla.mc_toggle_sdk(th, "acc.set.dark", "Dark Theme", cfg.screen.is_dark_mode, marrow.rect(x, y, w, 15.0f32))
+    if ndm != cfg.screen.is_dark_mode {
+        cfg.screen.is_dark_mode = ndm
+        ui.config_dirty = true
+    }
+    y += row_h
+
+    let nst: bool = kit_vanilla.mc_toggle_sdk(th, "acc.set.stype", "Show Slot Type", cfg.screen.show_equipped_stack_slot_type, marrow.rect(x, y, w, 15.0f32))
+    if nst != cfg.screen.show_equipped_stack_slot_type {
+        cfg.screen.show_equipped_stack_slot_type = nst
+        ui.config_dirty = true
+    }
+    y += row_h
+
+    let nlk: bool = kit_vanilla.mc_toggle_sdk(th, "acc.set.look", "Follow Cursor", cfg.screen.entity_looks_at_mouse_cursor, marrow.rect(x, y, w, 15.0f32))
+    if nlk != cfg.screen.entity_looks_at_mouse_cursor {
+        cfg.screen.entity_looks_at_mouse_cursor = nlk
+        ui.config_dirty = true
+    }
+
+    marrow.Ui.pop_clip()
+
+    if kit_vanilla.mc_button_sdk(th, "acc.set.cfg", labels.config_btn, true, marrow.rect(r.x + 6.0f32, r.y + r.h - 21.0f32, r.w - 12.0f32, 16.0f32)) {
+        ui.want_open_config = true
+    }
+    changed
+}

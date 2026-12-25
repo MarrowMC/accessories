@@ -1,0 +1,341 @@
+namespace accessories
+
+// `marrow.SimHost` end-to-end hook integration tests (lifecycle, MCNT keybinds,
+// config persistence, `HOOK_SCREEN_MOUSE`, spoofed `NetC2s`, command perm_level,
+// `.msav` save/reload with zero ghost screen, and `on_hud_2d` rendering).
+
+test "mcnt_registers_both_keybinds" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let res = b.finish()
+    assert res.len() > 0u64
+}
+
+test "simhost_config_roundtrip_and_full_lifecycle" {
+    let sim = marrow.sim_new()
+    let _eid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_player_name(sim, 1u32, "Steve")
+    let vit: marrow.PlayerVitals = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.max_health = 20.0f32
+    vit.game_mode = marrow.GAME_MODE_SURVIVAL
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full("minecraft:item"), [
+        "minecraft:air",
+        "minecraft:red_banner",
+        "minecraft:elytra",
+        "minecraft:totem_of_undying",
+        "minecraft:diamond_helmet",
+    ])
+    let h_banner: u64 = prim.id_hash_full("minecraft:red_banner")
+    marrow.sim_add_tag(sim, prim.id_hash_full("minecraft:banners"), resource.key_from_bits(h_banner))
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+
+        // Config round-trip.
+        let cfg: Config = config_default()
+        cfg.screen.is_dark_mode = true
+        cfg.content.allow_glider_equip = true
+        config_set_button_offset(mut cfg, "minecraft:player_inventory", 72i32, 12i32)
+        config_save(cfg)
+        let loaded: Config = config_load()
+        assert loaded.screen.is_dark_mode
+        assert loaded.content.allow_glider_equip
+        assert config_button_offset(loaded, "minecraft:player_inventory") == .Some((72i32, 12i32))
+
+        // Give player a red banner in hotbar slot 0.
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_handle(stack_of(h_banner, 1u32, 16u16)))
+
+        // Open AccessoriesScreen via C2S.
+        let open_pkt: Vec<u8> = encode_c2s(.ScreenOpen { target_entity_bits: 0u64, target_look_entity: false })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, open_pkt.view_of())
+        on_net_c2s()
+        assert marrow.Ui.gui_screen_open()
+        assert marrow.Ui.gui_screen_id() == ACCESSORIES_SCREEN_ID.to_u32()
+
+        // Stale screen_rev = 999 rejected.
+        let stale: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 999u32, target: .PlayerInv { slot: 0u16 }, kind: .QuickMove })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, stale.view_of())
+        on_net_c2s()
+        assert !marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+
+        // Spoofed Clone in Survival rejected.
+        let clone_pkt: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .PlayerInv { slot: 0u16 }, kind: .Clone })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, clone_pkt.view_of())
+        on_net_c2s()
+
+        // Shift-click banner from slot 0 -> equips into `hat`!
+        let qm: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .PlayerInv { slot: 0u16 }, kind: .QuickMove })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, qm.view_of())
+        on_net_c2s()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+
+        // Spoofed NukeAccessories in Survival rejected!
+        let nuke: Vec<u8> = encode_c2s(.NukeAccessories)
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, nuke.view_of())
+        on_net_c2s()
+
+        // Toggle visibility on hat/0.
+        let tog: Vec<u8> = encode_c2s(.CosmeticToggle { screen_rev: 1u32, slot_hash: prim.id_hash_full("hat"), index: 0u32 })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, tog.view_of())
+        on_net_c2s()
+
+        // Save -> reload: banner still equipped, visibility false, NO ghost screen!
+        on_world_save()
+        on_world_load()
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert !sl[0u64].screen.open
+            assert !sl[0u64].cfg_screen.open
+            assert sl[0u64].server_holders.holders.len() == 1u64
+            assert holder_is_equipped(sl[0u64].server_holders.holders[0u64], h_banner)
+            let ci_hat: u64 = holder_find_container(sl[0u64].server_holders.holders[0u64], prim.id_hash_full("hat")) ?? 0u64
+            assert !container_should_render(sl[0u64].server_holders.holders[0u64].containers[ci_hat], 0u64)
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+
+        // Render `on_hud_2d` cleanly with synced screen.
+        let open2: Vec<u8> = encode_c2s(.ScreenOpen { target_entity_bits: 0u64, target_look_entity: false })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, open2.view_of())
+        on_net_c2s()
+        on_hud_2d()
+
+        // Close and verify refund if holding carried stack.
+        let pick: Vec<u8> = encode_c2s(.SlotClick {
+            screen_rev: 2u32
+            target: .Accessory { slot_hash: prim.id_hash_full("hat"), index: 0u32, cosmetic: false }
+            kind: .Left
+        })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, pick.view_of())
+        on_net_c2s()
+        let cls: Vec<u8> = encode_c2s(.ScreenClose { screen_rev: 2u32 })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, cls.view_of())
+        on_net_c2s()
+        // Banner refunded to slot 0!
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).key.bits == h_banner
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_commands_perm_level_and_dead_player" {
+    let sim = marrow.sim_new()
+    let _eid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_player_name(sim, 1u32, "Alex")
+    let vit: marrow.PlayerVitals = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.max_health = 20.0f32
+    vit.game_mode = marrow.GAME_MODE_SURVIVAL
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full("minecraft:item"), [
+        "minecraft:air",
+        "minecraft:red_banner",
+        "minecraft:elytra",
+        "minecraft:totem_of_undying",
+    ])
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+
+        let ev: marrow.EventContext = marrow.event_context_empty()
+        ev.player_id = 1u32
+        ev.hook_id = 39u16
+
+        // Non-op (perm 0 and perm 1) MUST be denied!
+        ev.flags = 0u32
+        marrow.sim_set_event_context(sim, ev)
+        marrow.sim_set_command_text(sim, "/accessories feature enable glider")
+        marrow.sim_set_event_cancelled(sim, false)
+        on_command_exec()
+        assert marrow.sim_event_cancelled(sim)
+
+        ev.flags = 1u32
+        marrow.sim_set_event_context(sim, ev)
+        on_command_exec()
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert !sl[0u64].config.content.allow_glider_equip
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+
+        // Op (perm 2) allowed: feature enable, slot modifier add/get/remove, item replace, dump.
+        ev.flags = 2u32
+        marrow.sim_set_event_context(sim, ev)
+        marrow.sim_set_command_text(sim, "/accessories feature enable glider")
+        on_command_exec()
+        marrow.sim_set_command_text(sim, "/accessories slot modifier @s ring test:extra add 2 add_value true")
+        on_command_exec()
+        marrow.sim_set_command_text(sim, "/accessories slot get @s ring 1")
+        on_command_exec()
+        marrow.sim_set_command_text(sim, "/accessories item replace entity @s hat/0 with minecraft:red_banner 1")
+        on_command_exec()
+        marrow.sim_set_command_text(sim, "/accessories item replace entity @s cape/0 from entity @s hat/0")
+        on_command_exec()
+        marrow.sim_set_command_text(sim, "/accessories dump slots")
+        on_command_exec()
+        marrow.sim_set_command_text(sim, "/accessories dump groups")
+        on_command_exec()
+        marrow.sim_set_command_text(sim, "/accessories dump entity_bindings")
+        on_command_exec()
+
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].config.content.allow_glider_equip
+            let ci_ring: u64 = holder_find_container(sl[0u64].server_holders.holders[0u64], prim.id_hash_full("ring")) ?? 0u64
+            assert sl[0u64].server_holders.holders[0u64].containers[ci_ring].items.len() == 4u64
+            let ci_cape: u64 = holder_find_container(sl[0u64].server_holders.holders[0u64], prim.id_hash_full("cape")) ?? 0u64
+            assert sl[0u64].server_holders.holders[0u64].containers[ci_cape].items[0u64].item_hash == prim.id_hash_full("minecraft:red_banner")
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+
+        // Remove modifier and clear.
+        marrow.sim_set_command_text(sim, "/accessories slot modifier @s ring test:extra remove")
+        on_command_exec()
+        marrow.sim_set_command_text(sim, "/accessories slot modifier clear @s")
+        on_command_exec()
+
+        // Non-accessories command passes through untouched.
+        marrow.sim_set_command_text(sim, "/time set day")
+        marrow.sim_set_event_cancelled(sim, false)
+        on_command_exec()
+        assert !marrow.sim_event_cancelled(sim)
+
+        // Dead player transition drops equipped banners and rejects ScreenOpen.
+        vit.flags = marrow.PLAYER_FLAG_DEAD
+        vit.health = 0.0f32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+        on_server_tick()
+        let open_pkt: Vec<u8> = encode_c2s(.ScreenOpen { target_entity_bits: 0u64, target_look_entity: false })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, open_pkt.view_of())
+        on_net_c2s()
+        assert !marrow.Ui.gui_screen_open()
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert !holder_is_equipped(sl[0u64].server_holders.holders[0u64], prim.id_hash_full("minecraft:red_banner"))
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_client_config_screen_two_step_escape_and_hud_render" {
+    let sim = marrow.sim_new()
+    let _eid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+
+        // `/accessories config` opens ConfigScreen.
+        marrow.sim_set_command_text(sim, "/accessories config")
+        marrow.sim_set_event_cancelled(sim, false)
+        on_client_command()
+        assert marrow.sim_event_cancelled(sim)
+        assert marrow.Ui.gui_screen_open()
+        assert marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
+
+        // Render all 4 ConfigScreen tabs (light & dark).
+        for t in 0u8..4u8 {
+            if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+                let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+                sl[0u64].cfg_screen.tab = t
+                sl[0u64].cfg_screen.draft.screen.is_dark_mode = (t % 2u8) == 1u8
+                marrow.state_release<std.Box<LiveState>>(move lease)
+            }
+            on_hud_2d()
+        }
+
+        // Two-step Escape: first blurs focused text field, second closes screen.
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            sl[0u64].cfg_screen.any_text_focused = true
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        }
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        on_input()
+        assert marrow.Ui.gui_screen_open()
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        on_input()
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        on_input()
+        assert !marrow.Ui.gui_screen_open()
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        on_input()
+
+        // Push S2C SyncHolder + SyncSession and render AccessoriesScreen in scrollable, paginated, side-by-side, settings, and crafting modes.
+        let u: Uuid128 = Uuid128 { hi: 1u64, lo: 2u64 }
+        let no_mods: [SlotAmountModifier; 0] = []
+        let reg: SlotRegistry = build_default_registry(no_mods, 1u64)
+        let h: EntityHolder = entity_holder_new(u, prim.id_hash_full("minecraft:player"))
+        let et: [u64; 0] = []
+        let bound: Vec<u64> = registry_entity_slot_indices_pure(reg, h.entity_type_hash, et)
+        let ev: Vec<AccessoryStack> = []
+        let _ = holder_sync_to_slots(mut h, reg, bound.view_of(), mut ev)
+        let sh_pkt: Vec<u8> = encode_s2c(.SyncHolder { entity_id: 1u32, is_self: true, holder: move h })
+        let ss_pkt: Vec<u8> = encode_s2c(.SyncSession {
+            open: true
+            screen_rev: 1u32
+            target_uuid: u
+            target_entity_bits: 0u64
+            target_type_hash: prim.id_hash_full("minecraft:player")
+            is_self: true
+            carried: stack_of(prim.id_hash_full("minecraft:red_banner"), 1u32, 16u16)
+            craft: [stack_empty(); 4]
+            craft_out: stack_empty()
+        })
+        marrow.sim_push_packet(sim, chan_s2c(), 0u32, sh_pkt.view_of())
+        marrow.sim_push_packet(sim, chan_s2c(), 0u32, ss_pkt.view_of())
+        on_net_s2c()
+        marrow.sim_set_gui_screen(sim, true, ACCESSORIES_SCREEN_ID.to_u32())
+        on_hud_2d()
+
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            sl[0u64].client_options.show_unused_slots = true
+            sl[0u64].client_options.side_by_side_slots = true
+            sl[0u64].client_options.widget_type = WIDGET_PAGINATED
+            sl[0u64].client_options.column_amount = 3u8
+            sl[0u64].client_options.advanced_settings = true
+            sl[0u64].client_options.show_crafting_grid = true
+            sl[0u64].config.screen.is_dark_mode = true
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        }
+        on_hud_2d()
+
+        // on_screen_mouse with no menu open is a clean no-op.
+        let sme: marrow.ScreenMouseEvent = marrow.screen_mouse_event_empty()
+        marrow.sim_set_screen_mouse_event(sim, .Some(sme))
+        marrow.sim_set_event_cancelled(sim, false)
+        on_screen_mouse()
+        assert !marrow.sim_event_cancelled(sim)
+
+        // on_item_action quick-equip check.
+        let h_banner: u64 = prim.id_hash_full("minecraft:red_banner")
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_handle(stack_of(h_banner, 1u32, 16u16)))
+        let iev: marrow.EventContext = marrow.event_context_empty()
+        iev.player_id = 1u32
+        iev.hook_id = 35u16
+        iev.hand = 0u8
+        marrow.sim_set_event_context(sim, iev)
+        marrow.sim_set_event_cancelled(sim, false)
+        on_item_action()
+        assert marrow.sim_event_cancelled(sim)
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}

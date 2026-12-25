@@ -1,0 +1,1526 @@
+namespace accessories
+
+// Data-driven slot type, slot group, and entity binding loader matching upstream
+// `SlotTypeLoader`, `SlotGroupLoader`, `EntitySlotLoader`, `UniqueSlotHandling`,
+// and `ArmorSlotTypes`.
+//
+// Uses a bounded, fail-closed JSON parser (max 64 KiB, max depth 16, zero traps).
+// On `snap-8a9777f1`, reads all 23 built-in `data/accessories/accessories/**`
+// JSONs from `.clot` `Assets.read_asset`; arbitrary third-party namespace/datapack
+// discovery and `/reload` stacking plug directly into `apply_*_json` once
+// `GAP-ACC-02` (`Data.list_resource_stacks`) lands.
+
+/// Maximum accepted byte length for one `accessories/*.json` definition file.
+pub const MAX_DATA_JSON_BYTES: u64 = 65_536u64
+
+/// Maximum nesting depth permitted by the bounded JSON parser.
+priv const MAX_JSON_DEPTH: u32 = 16u32
+
+/// Maximum array elements parsed from one JSON field.
+priv const MAX_JSON_ARRAY_LEN: u64 = 256u64
+
+/// Extra per-slot metadata (`ExtraSlotTypeProperties`).
+@derive(Copy, Eq)
+pub struct ExtraSlotProps {
+    /// Whether this slot appears in item `"Slot: ..."` tooltips.
+    pub allow_tooltip_info: bool
+    /// Whether datapacks and `SlotModifier`s may resize this slot.
+    pub allow_resizing: bool
+    /// Whether right-click quick-equip from hand may target this slot.
+    pub allow_equip_from_use: bool
+    /// Datapack modification strictness.
+    pub strict_mode: StrictMode
+}
+
+/// Default `ExtraSlotProps` for shared data-driven slots.
+@budget(max_heap_allocs: 0)
+pub fn extra_slot_props_default() -> ExtraSlotProps {
+    ExtraSlotProps {
+        allow_tooltip_info: true
+        allow_resizing: true
+        allow_equip_from_use: true
+        strict_mode: .None
+    }
+}
+
+/// Resolved accessory slot type (`SlotTypeImpl`).
+pub struct SlotType {
+    /// Canonical slot name (e.g. `"ring"` or `"accessories_cosmetics:head"`).
+    pub name: str
+    /// `xxh64(name, 0)`.
+    pub name_hash: u64
+    /// Optional alternative translation key (empty when using `accessories.slot.<name>`).
+    pub alt_translation: str
+    /// Empty-slot sprite identifier (e.g. `"accessories:container/slot/ring"`).
+    pub icon: str
+    /// Precomputed `xxh64` of the `.clot` / `MSPR` VFS path for `icon`.
+    pub icon_vfs_hash: u64
+    /// Precomputed `xxh64(icon, 0)` alias for `MSPR` sprite lookup.
+    pub icon_id_hash: u64
+    /// Sort order (higher appears first inside its group, matching upstream `.reversed()`).
+    pub order: i32
+    /// Resolved base slot count (`0..=MAX_SLOTS_PER_TYPE`).
+    pub amount: u32
+    /// Ordered validator identifiers (e.g. `"accessories:tag"`).
+    pub validators: Vec<str>
+    /// Precomputed `xxh64` of each entry in `validators`.
+    pub validator_hashes: Vec<u64>
+    /// Precomputed item tag hash (`xxh64("accessories:<name>", 0)` or `xxh64("<ns>:<name>", 0)`).
+    pub tag_hash: u64
+    /// Death drop rule for this slot type.
+    pub drop_rule: DropRule
+    /// Extra unique-slot properties.
+    pub props: ExtraSlotProps
+    /// `true` for namespaced unique slots (`ns:path`).
+    pub is_unique: bool
+}
+
+/// Clones a `SlotType`.
+pub fn slot_type_clone(s: SlotType) -> SlotType {
+    let vh: Vec<u64> = Vec.with_capacity<u64>(s.validator_hashes.len())
+    for i in 0u64..s.validator_hashes.len() { vh.push(s.validator_hashes[i]) }
+    SlotType {
+        name: s.name.clone()
+        name_hash: s.name_hash
+        alt_translation: s.alt_translation.clone()
+        icon: s.icon.clone()
+        icon_vfs_hash: s.icon_vfs_hash
+        icon_id_hash: s.icon_id_hash
+        order: s.order
+        amount: s.amount
+        validators: clone_str_vec(s.validators.view_of())
+        validator_hashes: move vh
+        tag_hash: s.tag_hash
+        drop_rule: s.drop_rule
+        props: s.props
+        is_unique: s.is_unique
+    }
+}
+
+/// Resolved slot group (`SlotGroupImpl`).
+pub struct SlotGroup {
+    /// Group name (e.g. `"head"`, `"unsorted"`, or `"accessories_cosmetics"`).
+    pub name: str
+    /// `xxh64(name, 0)`.
+    pub name_hash: u64
+    /// Sort order (higher appears first, matching upstream `.reversed()`).
+    pub order: i32
+    /// Ordered slot names belonging to this group.
+    pub slots: Vec<str>
+    /// Precomputed `xxh64` of each slot name in `slots`.
+    pub slot_hashes: Vec<u64>
+    /// Group icon sprite identifier (e.g. `"accessories:container/slot/group/head"`).
+    pub icon: str
+    /// Precomputed `xxh64` of the `.clot` VFS path for `icon`.
+    pub icon_vfs_hash: u64
+    /// `true` when auto-created for a unique slot namespace.
+    pub is_unique: bool
+}
+
+/// Clones a `SlotGroup`.
+pub fn slot_group_clone(g: SlotGroup) -> SlotGroup {
+    let sh: Vec<u64> = Vec.with_capacity<u64>(g.slot_hashes.len())
+    for i in 0u64..g.slot_hashes.len() { sh.push(g.slot_hashes[i]) }
+    SlotGroup {
+        name: g.name.clone()
+        name_hash: g.name_hash
+        order: g.order
+        slots: clone_str_vec(g.slots.view_of())
+        slot_hashes: move sh
+        icon: g.icon.clone()
+        icon_vfs_hash: g.icon_vfs_hash
+        is_unique: g.is_unique
+    }
+}
+
+/// One entity-binding rule mapping an entity type or `#entity_type` tag to slot names.
+pub struct EntityBindingRule {
+    /// Target identifier without leading `#` (e.g. `"accessories:defaulted_targets"` or `"minecraft:player"`).
+    pub target: str
+    /// `xxh64(target, 0)`.
+    pub target_hash: u64
+    /// `true` when `target` is an `entity_type` tag (`#ns:path`).
+    pub is_tag: bool
+    /// Bound slot name hashes (in deterministic order).
+    pub slot_hashes: Vec<u64>
+    /// Bound slot names (parallel to `slot_hashes`).
+    pub slot_names: Vec<str>
+}
+
+/// Immutable-after-finalize registry of all slot types, slot groups, and entity bindings.
+pub struct SlotRegistry {
+    /// All resolved slot types (sorted by group order then slot order descending, then name).
+    pub slots: Vec<SlotType>
+    /// All resolved slot groups (sorted descending by `order`, tie-break name ascending).
+    pub groups: Vec<SlotGroup>
+    /// Entity-type and `#entity_type`-tag binding rules.
+    pub bindings: Vec<EntityBindingRule>
+    /// Monotonic revision incremented on rebuild/sync.
+    pub revision: u64
+    /// Number of JSON files successfully loaded from `.clot` `Assets.read_asset`.
+    pub loaded_asset_files: u32
+}
+
+/// Creates an empty `SlotRegistry`.
+pub fn slot_registry_empty() -> SlotRegistry {
+    SlotRegistry {
+        slots: []
+        groups: []
+        bindings: []
+        revision: 0u64
+        loaded_asset_files: 0u32
+    }
+}
+
+/// Converts a sprite identifier (`"ns:path"`) to its `.clot` VFS path (`"assets/ns/textures/gui/sprites/path.png"`).
+pub fn sprite_id_to_vfs_path(icon: str) -> str {
+    if icon.starts_with("assets/") {
+        return icon.clone()
+    }
+    let colon: Option<u64> = find_byte(icon, ':')
+    let (ns, path) = match colon {
+        .Some(ci) => (icon[0u64..ci].clone(), icon[(ci + 1u64)..icon.len()].clone()),
+        .None => ("accessories".clone(), icon.clone()),
+    }
+    if path.ends_with(".png") {
+        "assets/$ns/$path"
+    } else {
+        "assets/$ns/textures/gui/sprites/$path.png"
+    }
+}
+
+/// Computes the canonical item tag identifier hash for `slot_name`.
+pub fn slot_item_tag_hash(slot_name: str) -> u64 {
+    if is_unique_slot_name(slot_name) {
+        prim.id_hash_full(slot_name)
+    } else {
+        prim.id_hash(RES_NS, slot_name)
+    }
+}
+
+/// Finds the first index of ASCII byte `needle` in `s`.
+@budget(max_heap_allocs: 0)
+pub fn find_byte(s: str, needle: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a `SlotType` index by `name_hash`.
+@budget(max_heap_allocs: 0)
+pub fn registry_find_slot(reg: SlotRegistry, name_hash: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < reg.slots.len() {
+        if reg.slots[i].name_hash == name_hash {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a `SlotType` index by `name` (also stripping a leading `"accessories:"` prefix if shared).
+@budget(max_heap_allocs: 0)
+pub fn registry_find_slot_by_name(reg: SlotRegistry, name: str) -> Option<u64> {
+    let h: u64 = prim.id_hash_full(name)
+    if registry_find_slot(reg, h) is .Some(idx) {
+        return .Some(idx)
+    }
+    if name.starts_with("accessories:") && name.len() > 12u64 {
+        let short_h: u64 = prim.id_hash_full(name[12u64..name.len()])
+        return registry_find_slot(reg, short_h)
+    }
+    .None
+}
+
+/// Finds a `SlotGroup` index by `name_hash`.
+@budget(max_heap_allocs: 0)
+pub fn registry_find_group(reg: SlotRegistry, name_hash: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < reg.groups.len() {
+        if reg.groups[i].name_hash == name_hash {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the `name_hash` of the `SlotGroup` containing `slot_hash`, or `0` if none.
+@budget(max_heap_allocs: 0)
+pub fn registry_group_of_slot(reg: SlotRegistry, slot_hash: u64) -> u64 {
+    let gi: u64 = 0u64
+    while gi < reg.groups.len() {
+        let si: u64 = 0u64
+        while si < reg.groups[gi].slot_hashes.len() {
+            if reg.groups[gi].slot_hashes[si] == slot_hash {
+                return reg.groups[gi].name_hash
+            }
+            si += 1u64
+        }
+        gi += 1u64
+    }
+    0u64
+}
+
+/// Returns `true` when `entity_type_hash` belongs to one of the 4 built-in upstream entity-type tags.
+/// Used as a pure fallback when `Data.tag_has` is unavailable (e.g. pure unit tests without `SimHost`).
+@budget(max_heap_allocs: 0)
+pub fn builtin_entity_tag_has(tag_hash: u64, entity_type_hash: u64) -> bool {
+    let player: u64 = prim.id_hash_full("minecraft:player")
+    let stand: u64 = prim.id_hash_full("minecraft:armor_stand")
+    let mann: u64 = prim.id_hash_full("minecraft:mannequin")
+    let wolf: u64 = prim.id_hash_full("minecraft:wolf")
+    let horse: u64 = prim.id_hash_full("minecraft:horse")
+    let donkey: u64 = prim.id_hash_full("minecraft:donkey")
+    let mule: u64 = prim.id_hash_full("minecraft:mule")
+    let camel: u64 = prim.id_hash_full("minecraft:camel")
+    let llama: u64 = prim.id_hash_full("minecraft:llama")
+    let pig: u64 = prim.id_hash_full("minecraft:pig")
+    let strider: u64 = prim.id_hash_full("minecraft:strider")
+
+    if tag_hash == prim.id_hash_full("accessories:defaulted_targets")
+        || tag_hash == prim.id_hash_full("accessories:cosmetic_armor_targets")
+    {
+        return entity_type_hash == player || entity_type_hash == stand || entity_type_hash == mann
+    }
+    if tag_hash == prim.id_hash_full("accessories:cosmetic_animal_armor_targets") {
+        return entity_type_hash == wolf || entity_type_hash == horse || entity_type_hash == llama
+    }
+    if tag_hash == prim.id_hash_full("accessories:cosmetic_saddle_targets") {
+        return entity_type_hash == horse || entity_type_hash == donkey || entity_type_hash == mule
+            || entity_type_hash == camel || entity_type_hash == llama || entity_type_hash == pig
+            || entity_type_hash == strider
+    }
+    if tag_hash == prim.id_hash_full("accessories:equipment_manageable") {
+        return entity_type_hash == stand
+    }
+    if tag_hash == prim.id_hash_full("accessories:modifiable_entity_accessories_whitelist") {
+        return entity_type_hash == stand || entity_type_hash == horse || entity_type_hash == donkey
+            || entity_type_hash == mule || entity_type_hash == camel || entity_type_hash == llama
+            || entity_type_hash == pig || entity_type_hash == strider
+    }
+    false
+}
+
+/// Returns ordered `SlotType` indices bound to `entity_type_hash` using a pure tag predicate.
+pub fn registry_entity_slot_indices_pure(
+    reg: SlotRegistry,
+    entity_type_hash: u64,
+    extra_tags: [u64],
+) -> Vec<u64> {
+    let bound: Vec<u64> = []
+    for bi in 0u64..reg.bindings.len() {
+        let matched: bool = if reg.bindings[bi].is_tag {
+            builtin_entity_tag_has(reg.bindings[bi].target_hash, entity_type_hash)
+                || u64_slice_contains(extra_tags, reg.bindings[bi].target_hash)
+        } else {
+            reg.bindings[bi].target_hash == entity_type_hash
+        }
+        if matched {
+            for si in 0u64..reg.bindings[bi].slot_hashes.len() {
+                let sh: u64 = reg.bindings[bi].slot_hashes[si]
+                if !u64_slice_contains(bound.view_of(), sh) {
+                    bound.push(sh)
+                }
+            }
+        }
+    }
+    // Emit in canonical registry order (group order desc, slot order desc).
+    let out: Vec<u64> = []
+    for ri in 0u64..reg.slots.len() {
+        if u64_slice_contains(bound.view_of(), reg.slots[ri].name_hash) {
+            out.push(ri)
+        }
+    }
+    out
+}
+
+/// Returns ordered `SlotType` indices bound to `entity_type_hash`, consulting live `marrow.Data.tag_has`.
+pub fn registry_entity_slot_indices_live(
+    reg: SlotRegistry,
+    entity_type_hash: u64,
+) -> Vec<u64> needs { marrow.Data } {
+    let key: resource.ResourceKey = resource.key_from_bits(entity_type_hash)
+    let bound: Vec<u64> = []
+    for bi in 0u64..reg.bindings.len() {
+        let matched: bool = if reg.bindings[bi].is_tag {
+            marrow.Data.tag_has(reg.bindings[bi].target_hash, key)
+                || builtin_entity_tag_has(reg.bindings[bi].target_hash, entity_type_hash)
+        } else {
+            reg.bindings[bi].target_hash == entity_type_hash
+        }
+        if matched {
+            for si in 0u64..reg.bindings[bi].slot_hashes.len() {
+                let sh: u64 = reg.bindings[bi].slot_hashes[si]
+                if !u64_slice_contains(bound.view_of(), sh) {
+                    bound.push(sh)
+                }
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for ri in 0u64..reg.slots.len() {
+        if u64_slice_contains(bound.view_of(), reg.slots[ri].name_hash) {
+            out.push(ri)
+        }
+    }
+    out
+}
+
+/// Zero-allocation slice membership check for `u64`.
+@budget(max_heap_allocs: 0)
+pub fn u64_slice_contains(xs: [u64], v: u64) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == v { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Zero-allocation `str` slice membership check.
+@budget(max_heap_allocs: 0)
+pub fn str_slice_contains(xs: [str], v: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == v { return true }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Builder & JSON parsing
+// ---------------------------------------------------------------------------
+
+priv struct RawSlotDraft {
+    pub name: str
+    pub alt_translation: str
+    pub icon: str
+    pub has_order: bool
+    pub order: i32
+    pub has_base_amount: bool
+    pub base_amount: i32
+    pub offset_amount: i32
+    pub validators: Vec<str>
+    pub has_drop_rule: bool
+    pub drop_rule: DropRule
+    pub props: ExtraSlotProps
+}
+
+priv struct RawGroupDraft {
+    pub name: str
+    pub has_order: bool
+    pub order: i32
+    pub slots: Vec<str>
+    pub icon: str
+    pub is_shared: bool
+}
+
+priv struct RawBindingDraft {
+    pub key: str
+    pub entities: Vec<str>
+    pub slots: Vec<str>
+}
+
+/// Mutable accumulator used to merge unique slots, `slot/*.json`, `group/*.json`,
+/// `entity/*.json`, and config `SlotAmountModifier`s into a `SlotRegistry`.
+pub struct SlotRegistryBuilder {
+    priv slots: Vec<RawSlotDraft>
+    priv groups: Vec<RawGroupDraft>
+    priv bindings: Vec<RawBindingDraft>
+    priv unique_bindings: Vec<RawBindingDraft>
+    priv loaded_files: u32
+}
+
+/// Creates a new `SlotRegistryBuilder` pre-seeded with the 6 upstream `ArmorSlotTypes` unique slots.
+pub fn registry_builder_new() -> SlotRegistryBuilder {
+    let b: SlotRegistryBuilder = SlotRegistryBuilder {
+        slots: []
+        groups: []
+        bindings: []
+        unique_bindings: []
+        loaded_files: 0u32
+    }
+    register_builtin_armor_slots(mut b)
+    b
+}
+
+priv fn register_builtin_armor_slots(mut b: SlotRegistryBuilder) {
+    let props: ExtraSlotProps = ExtraSlotProps {
+        allow_tooltip_info: false
+        allow_resizing: false
+        allow_equip_from_use: false
+        strict_mode: .Partial
+    }
+    let _ = registry_builder_add_unique_slot(mut b, SLOT_COSMETIC_HEAD, 1u32, "minecraft:container/slot/helmet", [SLOT_COSMETIC_HEAD], props, [])
+    let _ = registry_builder_add_unique_slot(mut b, SLOT_COSMETIC_CHEST, 1u32, "minecraft:container/slot/chestplate", [SLOT_COSMETIC_CHEST], props, [])
+    let _ = registry_builder_add_unique_slot(mut b, SLOT_COSMETIC_LEGS, 1u32, "minecraft:container/slot/leggings", [SLOT_COSMETIC_LEGS], props, [])
+    let _ = registry_builder_add_unique_slot(mut b, SLOT_COSMETIC_FEET, 1u32, "minecraft:container/slot/boots", [SLOT_COSMETIC_FEET], props, [])
+    let _ = registry_builder_add_unique_slot(mut b, SLOT_COSMETIC_ANIMAL_BODY, 1u32, "minecraft:container/slot/horse_armor", [SLOT_COSMETIC_ANIMAL_BODY], props, [])
+    let _ = registry_builder_add_unique_slot(mut b, SLOT_COSMETIC_SADDLE, 1u32, "minecraft:container/slot/saddle", [SLOT_COSMETIC_SADDLE], props, [])
+}
+
+priv fn find_slot_draft(b: SlotRegistryBuilder, name: str) -> Option<u64> {
+    for i in 0u64..b.slots.len() {
+        if b.slots[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_group_draft(b: SlotRegistryBuilder, name: str) -> Option<u64> {
+    for i in 0u64..b.groups.len() {
+        if b.groups[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Registers a programmatic unique slot (`ns:path`, matching `UniqueSlotHandling`).
+/// Returns `false` if invalid, duplicate, or at `MAX_SLOT_TYPES`.
+pub fn registry_builder_add_unique_slot(
+    mut b: SlotRegistryBuilder,
+    name: str,
+    amount: u32,
+    icon: str,
+    validators: [str],
+    props: ExtraSlotProps,
+    entity_targets: [str],
+) -> bool {
+    if !is_unique_slot_name(name) || !is_valid_id_str(name, 96u64) {
+        return false
+    }
+    if find_slot_draft(b, name).is_some() || b.slots.len() >= MAX_SLOT_TYPES {
+        return false
+    }
+    let amt: i32 = if amount > MAX_SLOTS_PER_TYPE { MAX_SLOTS_PER_TYPE.to_i32() } else { amount.to_i32() }
+    let vals: Vec<str> = []
+    for i in 0u64..validators.len() {
+        if is_valid_id_str(validators[i], 96u64) && !str_slice_contains(vals.view_of(), validators[i]) {
+            vals.push(validators[i].clone())
+        }
+    }
+    b.slots.push(RawSlotDraft {
+        name: name.clone()
+        alt_translation: ""
+        icon: if icon.is_empty() { EMPTY_SLOT_ICON.clone() } else { icon.clone() }
+        has_order: false
+        order: 1000i32
+        has_base_amount: true
+        base_amount: amt
+        offset_amount: 0i32
+        validators: move vals
+        has_drop_rule: false
+        drop_rule: .Default
+        props: props
+    })
+    if entity_targets.len() > 0u64 {
+        b.unique_bindings.push(RawBindingDraft {
+            key: name.clone()
+            entities: clone_str_vec(entity_targets)
+            slots: [name.clone()]
+        })
+    }
+    true
+}
+
+/// Derives a slot name from a relative path under `accessories/slot/` (without `.json`).
+/// `"ring"` -> `"ring"`; `"mymod/pouch"` -> `"mymod:pouch"` (matches `SlotTypeLoader.mapFrom`).
+pub fn slot_name_from_rel_path(rel_stem: str) -> Option<str> {
+    if rel_stem.is_empty() || rel_stem.len() > 96u64 {
+        return .None
+    }
+    let parts: Vec<str> = rel_stem.split("/")
+    if parts.len() == 0u64 { return .None }
+    let last: str = parts[parts.len() - 1u64]
+    let out: str = if parts.len() > 1u64 {
+        let ns: str = parts[0u64]
+        "$ns:$last"
+    } else {
+        last.clone()
+    }
+    if !is_valid_id_str(out, 96u64) { return .None }
+    .Some(move out)
+}
+
+/// Parses and merges one `data/<ns>/accessories/slot/<rel_stem>.json` payload.
+/// Returns `false` (leaving `b` unchanged) when JSON is malformed or invalid.
+pub fn registry_builder_apply_slot_json(
+    mut b: SlotRegistryBuilder,
+    rel_stem: str,
+    raw: [u8],
+) -> bool {
+    if raw.len() == 0u64 || raw.len() > MAX_DATA_JSON_BYTES { return false }
+    let .Some(slot_name) = slot_name_from_rel_path(rel_stem) else { return false }
+    let pos: u64 = 0u64
+    json_skip_ws(raw, mut pos)
+    if !json_eat(raw, mut pos, '{') { return false }
+
+    let replace: bool = false
+    let icon: str = ""
+    let has_icon: bool = false
+    let has_order: bool = false
+    let order: i32 = 1000i32
+    let has_amount: bool = false
+    let amount: i32 = 1i32
+    let has_op: bool = false
+    let op: OperationType = .Set
+    let has_validators: bool = false
+    let validators: Vec<str> = []
+    let has_drop: bool = false
+    let drop_rule: DropRule = .Default
+
+    json_skip_ws(raw, mut pos)
+    if !json_eat(raw, mut pos, '}') {
+        loop {
+            let .Some(key) = json_read_str(raw, mut pos) else { return false }
+            json_skip_ws(raw, mut pos)
+            if !json_eat(raw, mut pos, ':') { return false }
+            json_skip_ws(raw, mut pos)
+            if key == "replace" {
+                let .Some(v) = json_read_bool(raw, mut pos) else { return false }
+                replace = v
+            } else if key == "icon" {
+                let .Some(v) = json_read_str(raw, mut pos) else { return false }
+                if !is_valid_id_str(v, 160u64) { return false }
+                icon = move v
+                has_icon = true
+            } else if key == "order" {
+                let .Some(v) = json_read_i32(raw, mut pos) else { return false }
+                order = v
+                has_order = true
+            } else if key == "amount" {
+                let .Some(v) = json_read_i32(raw, mut pos) else { return false }
+                amount = clamp_i32(v, -1024i32, 1024i32)
+                has_amount = true
+            } else if key == "operation" {
+                let .Some(v) = json_read_str(raw, mut pos) else { return false }
+                let .Some(parsed_op) = operation_type_parse(v) else { return false }
+                op = parsed_op
+                has_op = true
+            } else if key == "validators" {
+                let .Some(vs) = json_read_str_array(raw, mut pos) else { return false }
+                for vi in 0u64..vs.len() {
+                    if !is_valid_id_str(vs[vi], 128u64) { return false }
+                }
+                validators = move vs
+                has_validators = true
+            } else if key == "dropRule" || key == "drop_rule" {
+                let .Some(v) = json_read_str(raw, mut pos) else { return false }
+                let .Some(dr) = drop_rule_parse(v) else { return false }
+                drop_rule = dr
+                has_drop = true
+            } else {
+                if !json_skip_val(raw, mut pos, 0u32) { return false }
+            }
+            json_skip_ws(raw, mut pos)
+            if json_eat(raw, mut pos, ',') {
+                json_skip_ws(raw, mut pos)
+                continue
+            }
+            if json_eat(raw, mut pos, '}') { break }
+            return false
+        }
+    }
+    json_skip_ws(raw, mut pos)
+    if pos != raw.len() { return false }
+
+    // Upstream ignores `"any"` when constructing concrete SlotTypes.
+    if slot_name == SLOT_ANY {
+        return true
+    }
+
+    let idx: u64 = match find_slot_draft(b, slot_name) {
+        .Some(i) => i,
+        .None => {
+            if b.slots.len() >= MAX_SLOT_TYPES { return false }
+            let ni: u64 = b.slots.len()
+            b.slots.push(RawSlotDraft {
+                name: slot_name.clone()
+                alt_translation: ""
+                icon: ""
+                has_order: false
+                order: 1000i32
+                has_base_amount: false
+                base_amount: 1i32
+                offset_amount: 0i32
+                validators: []
+                has_drop_rule: false
+                drop_rule: .Default
+                props: extra_slot_props_default()
+            })
+            ni
+        },
+    }
+
+    if replace && b.slots[idx].props.strict_mode == .None {
+        b.slots[idx].validators.clear()
+        b.slots[idx].offset_amount = 0i32
+        b.slots[idx].has_base_amount = false
+        b.slots[idx].has_order = false
+        b.slots[idx].has_drop_rule = false
+        b.slots[idx].icon = ""
+    }
+    if has_icon { b.slots[idx].icon = move icon }
+    if has_order {
+        b.slots[idx].order = order
+        b.slots[idx].has_order = true
+    }
+    if has_amount && b.slots[idx].props.allow_resizing {
+        let eff_op: OperationType = if has_op { op } else { .Set }
+        match eff_op {
+            .Set => {
+                b.slots[idx].base_amount = amount
+                b.slots[idx].has_base_amount = true
+            },
+            .Add => {
+                b.slots[idx].offset_amount = clamp_i32(b.slots[idx].offset_amount + amount, -1024i32, 1024i32)
+            },
+            .Sub => {
+                b.slots[idx].offset_amount = clamp_i32(b.slots[idx].offset_amount - amount, -1024i32, 1024i32)
+            },
+        }
+    }
+    if has_validators && b.slots[idx].props.strict_mode == .None {
+        for vi in 0u64..validators.len() {
+            if !str_slice_contains(b.slots[idx].validators.view_of(), validators[vi]) {
+                b.slots[idx].validators.push(validators[vi].clone())
+            }
+        }
+    }
+    if has_drop {
+        b.slots[idx].drop_rule = drop_rule
+        b.slots[idx].has_drop_rule = true
+    }
+    true
+}
+
+/// Parses and merges one `data/<ns>/accessories/group/<rel_stem>.json` payload.
+pub fn registry_builder_apply_group_json(
+    mut b: SlotRegistryBuilder,
+    rel_stem: str,
+    raw: [u8],
+) -> bool {
+    if raw.len() == 0u64 || raw.len() > MAX_DATA_JSON_BYTES { return false }
+    let .Some(group_name) = slot_name_from_rel_path(rel_stem) else { return false }
+    let is_shared: bool = !is_unique_slot_name(group_name)
+    let pos: u64 = 0u64
+    json_skip_ws(raw, mut pos)
+    if !json_eat(raw, mut pos, '{') { return false }
+
+    let replace: bool = false
+    let has_order: bool = false
+    let order: i32 = 0i32
+    let has_icon: bool = false
+    let icon: str = ""
+    let slots: Vec<str> = []
+
+    json_skip_ws(raw, mut pos)
+    if !json_eat(raw, mut pos, '}') {
+        loop {
+            let .Some(key) = json_read_str(raw, mut pos) else { return false }
+            json_skip_ws(raw, mut pos)
+            if !json_eat(raw, mut pos, ':') { return false }
+            json_skip_ws(raw, mut pos)
+            if key == "replace" {
+                let .Some(v) = json_read_bool(raw, mut pos) else { return false }
+                replace = v
+            } else if key == "order" {
+                let .Some(v) = json_read_i32(raw, mut pos) else { return false }
+                order = v
+                has_order = true
+            } else if key == "icon" {
+                let .Some(v) = json_read_str(raw, mut pos) else { return false }
+                if !is_valid_id_str(v, 160u64) { return false }
+                icon = move v
+                has_icon = true
+            } else if key == "slots" {
+                let .Some(vs) = json_read_str_array(raw, mut pos) else { return false }
+                for vi in 0u64..vs.len() {
+                    if !is_valid_id_str(vs[vi], 96u64) { return false }
+                }
+                slots = move vs
+            } else {
+                if !json_skip_val(raw, mut pos, 0u32) { return false }
+            }
+            json_skip_ws(raw, mut pos)
+            if json_eat(raw, mut pos, ',') {
+                json_skip_ws(raw, mut pos)
+                continue
+            }
+            if json_eat(raw, mut pos, '}') { break }
+            return false
+        }
+    }
+    json_skip_ws(raw, mut pos)
+    if pos != raw.len() { return false }
+
+    let idx: u64 = match find_group_draft(b, group_name) {
+        .Some(i) => i,
+        .None => {
+            if b.groups.len() >= MAX_SLOT_GROUPS { return false }
+            let ni: u64 = b.groups.len()
+            b.groups.push(RawGroupDraft {
+                name: group_name.clone()
+                has_order: false
+                order: 0i32
+                slots: []
+                icon: UNKNOWN_GROUP_ICON.clone()
+                is_shared: is_shared
+            })
+            ni
+        },
+    }
+    if replace && is_shared {
+        b.groups[idx].slots.clear()
+    }
+    if is_shared {
+        for si in 0u64..slots.len() {
+            if !str_slice_contains(b.groups[idx].slots.view_of(), slots[si]) {
+                b.groups[idx].slots.push(slots[si].clone())
+            }
+        }
+        if has_order {
+            b.groups[idx].order = order
+            b.groups[idx].has_order = true
+        }
+    }
+    if has_icon {
+        b.groups[idx].icon = move icon
+    }
+    true
+}
+
+/// Parses and merges one `data/<ns>/accessories/entity/<key>.json` payload.
+pub fn registry_builder_apply_entity_json(
+    mut b: SlotRegistryBuilder,
+    file_key: str,
+    raw: [u8],
+) -> bool {
+    if raw.len() == 0u64 || raw.len() > MAX_DATA_JSON_BYTES { return false }
+    let pos: u64 = 0u64
+    json_skip_ws(raw, mut pos)
+    if !json_eat(raw, mut pos, '{') { return false }
+
+    let replace: bool = false
+    let entities: Vec<str> = []
+    let slots: Vec<str> = []
+
+    json_skip_ws(raw, mut pos)
+    if !json_eat(raw, mut pos, '}') {
+        loop {
+            let .Some(key) = json_read_str(raw, mut pos) else { return false }
+            json_skip_ws(raw, mut pos)
+            if !json_eat(raw, mut pos, ':') { return false }
+            json_skip_ws(raw, mut pos)
+            if key == "replace" {
+                let .Some(v) = json_read_bool(raw, mut pos) else { return false }
+                replace = v
+            } else if key == "entities" {
+                let .Some(vs) = json_read_str_array(raw, mut pos) else { return false }
+                for vi in 0u64..vs.len() {
+                    let e: str = vs[vi]
+                    let bare: str = if e.starts_with("#") && e.len() > 1u64 {
+                        e[1u64..e.len()].clone()
+                    } else {
+                        e.clone()
+                    }
+                    if !is_valid_id_str(bare, 128u64) { return false }
+                }
+                entities = move vs
+            } else if key == "slots" {
+                let .Some(vs) = json_read_str_array(raw, mut pos) else { return false }
+                for vi in 0u64..vs.len() {
+                    if !is_valid_id_str(vs[vi], 96u64) { return false }
+                }
+                slots = move vs
+            } else {
+                if !json_skip_val(raw, mut pos, 0u32) { return false }
+            }
+            json_skip_ws(raw, mut pos)
+            if json_eat(raw, mut pos, ',') {
+                json_skip_ws(raw, mut pos)
+                continue
+            }
+            if json_eat(raw, mut pos, '}') { break }
+            return false
+        }
+    }
+    json_skip_ws(raw, mut pos)
+    if pos != raw.len() { return false }
+
+    let found: Option<u64> = .None
+    for i in 0u64..b.bindings.len() {
+        if b.bindings[i].key == file_key {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        if replace {
+            b.bindings[idx].entities.clear()
+            b.bindings[idx].slots.clear()
+        }
+        for ei in 0u64..entities.len() {
+            if !str_slice_contains(b.bindings[idx].entities.view_of(), entities[ei]) {
+                b.bindings[idx].entities.push(entities[ei].clone())
+            }
+        }
+        for si in 0u64..slots.len() {
+            if !str_slice_contains(b.bindings[idx].slots.view_of(), slots[si]) {
+                b.bindings[idx].slots.push(slots[si].clone())
+            }
+        }
+    } else if b.bindings.len() < 256u64 {
+        b.bindings.push(RawBindingDraft {
+            key: file_key.clone()
+            entities: move entities
+            slots: move slots
+        })
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn cmp_str_asc(a: str, b: str) -> Ordering {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+        i += 1u64
+    }
+    if a.len() < b.len() { .Less }
+    else if a.len() > b.len() { .Greater }
+    else { .Equal }
+}
+
+priv fn slot_before(a_order: i32, a_name: str, b_order: i32, b_name: str) -> bool {
+    if a_order != b_order {
+        return a_order > b_order
+    }
+    cmp_str_asc(a_name, b_name) == .Less
+}
+
+/// Finalizes `b` with config `modifiers` into a deterministic `SlotRegistry`.
+pub fn registry_builder_finish(
+    mut b: SlotRegistryBuilder,
+    modifiers: [SlotAmountModifier],
+    revision: u64,
+) -> SlotRegistry {
+    // 1. Apply config slot-amount modifiers.
+    for mi in 0u64..modifiers.len() {
+        if find_slot_draft(b, modifiers[mi].slot_type) is .Some(si) {
+            if b.slots[si].props.allow_resizing {
+                b.slots[si].offset_amount = clamp_i32(
+                    b.slots[si].offset_amount + modifiers[mi].amount,
+                    -1024i32,
+                    1024i32,
+                )
+            }
+        }
+    }
+
+    // 2. Materialize SlotType entries.
+    let raw_slots: Vec<SlotType> = Vec.with_capacity<SlotType>(b.slots.len())
+    for i in 0u64..b.slots.len() {
+        let name: str = b.slots[i].name.clone()
+        if name == SLOT_ANY { continue }
+        let base: i32 = if b.slots[i].has_base_amount {
+            if b.slots[i].base_amount < 0i32 { 0i32 } else { b.slots[i].base_amount }
+        } else {
+            1i32
+        }
+        let total: i32 = clamp_i32(base + b.slots[i].offset_amount, 0i32, MAX_SLOTS_PER_TYPE.to_i32())
+        let vals: Vec<str> = clone_str_vec(b.slots[i].validators.view_of())
+        if vals.is_empty() {
+            vals.push(PRED_TAG.clone())
+            vals.push(PRED_COMPONENT.clone())
+        }
+        let vhashes: Vec<u64> = Vec.with_capacity<u64>(vals.len())
+        for vi in 0u64..vals.len() {
+            vhashes.push(prim.id_hash_full(vals[vi]))
+        }
+        let icon: str = if b.slots[i].icon.is_empty() {
+            EMPTY_SLOT_ICON.clone()
+        } else {
+            b.slots[i].icon.clone()
+        }
+        let vfs_path: str = sprite_id_to_vfs_path(icon)
+        let is_uniq: bool = is_unique_slot_name(name)
+        let nh: u64 = prim.id_hash_full(name)
+        let th: u64 = slot_item_tag_hash(name)
+        let ivh: u64 = prim.id_hash_full(vfs_path)
+        let iih: u64 = prim.id_hash_full(icon)
+        raw_slots.push(SlotType {
+            name: move name
+            name_hash: nh
+            alt_translation: b.slots[i].alt_translation.clone()
+            icon: move icon
+            icon_vfs_hash: ivh
+            icon_id_hash: iih
+            order: if b.slots[i].has_order { b.slots[i].order } else { 1000i32 }
+            amount: total.to_u32()
+            validators: move vals
+            validator_hashes: move vhashes
+            tag_hash: th
+            drop_rule: if b.slots[i].has_drop_rule { b.slots[i].drop_rule } else { .Default }
+            props: b.slots[i].props
+            is_unique: is_uniq
+        })
+    }
+
+    // 3. Build SlotGroups (matching SlotGroupLoader.mapFrom).
+    let assigned: Vec<bool> = Vec.filled<bool>(raw_slots.len(), false)
+    let groups: Vec<SlotGroup> = []
+    let unsorted_order: i32 = 30i32
+    let unsorted_icon: str = UNKNOWN_GROUP_ICON.clone()
+
+    for gi in 0u64..b.groups.len() {
+        let gname: str = b.groups[gi].name.clone()
+        if gname == GROUP_UNSORTED {
+            if b.groups[gi].has_order { unsorted_order = b.groups[gi].order }
+            if !b.groups[gi].icon.is_empty() { unsorted_icon = b.groups[gi].icon.clone() }
+            continue
+        }
+        if !b.groups[gi].is_shared { continue }
+        let g_indices: Vec<u64> = []
+        for si in 0u64..b.groups[gi].slots.len() {
+            let want: str = b.groups[gi].slots[si]
+            for ri in 0u64..raw_slots.len() {
+                if raw_slots[ri].name == want {
+                    if !assigned[ri] {
+                        assigned[ri] = true
+                        g_indices.push(ri)
+                    }
+                    break
+                }
+            }
+        }
+        sort_slot_indices(raw_slots.view_of(), mut g_indices)
+        let g_names: Vec<str> = Vec.with_capacity<str>(g_indices.len())
+        let g_hashes: Vec<u64> = Vec.with_capacity<u64>(g_indices.len())
+        for k in 0u64..g_indices.len() {
+            let ri: u64 = g_indices[k]
+            g_names.push(raw_slots[ri].name.clone())
+            g_hashes.push(raw_slots[ri].name_hash)
+        }
+        let gicon: str = if b.groups[gi].icon.is_empty() { UNKNOWN_GROUP_ICON.clone() } else { b.groups[gi].icon.clone() }
+        let gvfs: str = sprite_id_to_vfs_path(gicon)
+        let gh: u64 = prim.id_hash_full(gname)
+        let gvh: u64 = prim.id_hash_full(gvfs)
+        groups.push(SlotGroup {
+            name: move gname
+            name_hash: gh
+            order: if b.groups[gi].has_order { b.groups[gi].order } else { 0i32 }
+            slots: move g_names
+            slot_hashes: move g_hashes
+            icon: move gicon
+            icon_vfs_hash: gvh
+            is_unique: false
+        })
+    }
+
+    // Remaining slots: unique -> `<ns>` group (order 5), shared -> `unsorted`.
+    let unsorted_idx: Vec<u64> = []
+    let uniq_ns: Vec<str> = []
+    let uniq_lists: Vec<Vec<u64>> = []
+    for ri in 0u64..raw_slots.len() {
+        if assigned[ri] { continue }
+        if raw_slots[ri].is_unique {
+            let nm: str = raw_slots[ri].name
+            let ci: u64 = find_byte(nm, ':') ?? 0u64
+            let ns: str = nm[0u64..ci].clone()
+            let ufound: Option<u64> = .None
+            for ui in 0u64..uniq_ns.len() {
+                if uniq_ns[ui] == ns {
+                    ufound = .Some(ui)
+                    break
+                }
+            }
+            if ufound is .Some(ui) {
+                uniq_lists[ui].push(ri)
+            } else {
+                uniq_ns.push(move ns)
+                uniq_lists.push([ri])
+            }
+        } else {
+            unsorted_idx.push(ri)
+        }
+    }
+
+    sort_slot_indices(raw_slots.view_of(), mut unsorted_idx)
+    let u_names: Vec<str> = []
+    let u_hashes: Vec<u64> = []
+    for k in 0u64..unsorted_idx.len() {
+        let ri: u64 = unsorted_idx[k]
+        u_names.push(raw_slots[ri].name.clone())
+        u_hashes.push(raw_slots[ri].name_hash)
+    }
+    let uvfs: str = sprite_id_to_vfs_path(unsorted_icon)
+    let uvh: u64 = prim.id_hash_full(uvfs)
+    groups.push(SlotGroup {
+        name: GROUP_UNSORTED.clone()
+        name_hash: prim.id_hash_full(GROUP_UNSORTED)
+        order: unsorted_order
+        slots: move u_names
+        slot_hashes: move u_hashes
+        icon: move unsorted_icon
+        icon_vfs_hash: uvh
+        is_unique: false
+    })
+
+    for ui in 0u64..uniq_ns.len() {
+        let list: Vec<u64> = []
+        for k in 0u64..uniq_lists[ui].len() { list.push(uniq_lists[ui][k]) }
+        sort_slot_indices(raw_slots.view_of(), mut list)
+        let qn: Vec<str> = []
+        let qh: Vec<u64> = []
+        for k in 0u64..list.len() {
+            qn.push(raw_slots[list[k]].name.clone())
+            qh.push(raw_slots[list[k]].name_hash)
+        }
+        let gname: str = uniq_ns[ui].clone()
+        let gh: u64 = prim.id_hash_full(gname)
+        let gicon: str = UNKNOWN_GROUP_ICON.clone()
+        let gvh: u64 = prim.id_hash_full(sprite_id_to_vfs_path(gicon))
+        groups.push(SlotGroup {
+            name: move gname
+            name_hash: gh
+            order: 5i32
+            slots: move qn
+            slot_hashes: move qh
+            icon: move gicon
+            icon_vfs_hash: gvh
+            is_unique: true
+        })
+    }
+
+    // Insertion-sort groups by order descending, then name ascending.
+    let gi: u64 = 1u64
+    while gi < groups.len() {
+        let j: u64 = gi
+        while j > 0u64 && slot_before(groups[j].order, groups[j].name, groups[j - 1u64].order, groups[j - 1u64].name) {
+            let tmp: SlotGroup = slot_group_clone(groups[j - 1u64])
+            groups[j - 1u64] = slot_group_clone(groups[j])
+            groups[j] = move tmp
+            j -= 1u64
+        }
+        gi += 1u64
+    }
+
+    // Order `slots` canonically by group order, then slot order within group.
+    let ordered_slots: Vec<SlotType> = Vec.with_capacity<SlotType>(raw_slots.len())
+    for g in 0u64..groups.len() {
+        for s in 0u64..groups[g].slot_hashes.len() {
+            let sh: u64 = groups[g].slot_hashes[s]
+            for ri in 0u64..raw_slots.len() {
+                if raw_slots[ri].name_hash == sh {
+                    ordered_slots.push(slot_type_clone(raw_slots[ri]))
+                    break
+                }
+            }
+        }
+    }
+
+    // 4. Materialize entity binding rules (respecting StrictMode.Full on datapack bindings).
+    let bindings: Vec<EntityBindingRule> = []
+    for bi in 0u64..b.bindings.len() {
+        append_binding_draft(mut bindings, ordered_slots.view_of(), b.bindings[bi], true)
+    }
+    for bi in 0u64..b.unique_bindings.len() {
+        append_binding_draft(mut bindings, ordered_slots.view_of(), b.unique_bindings[bi], false)
+    }
+
+    SlotRegistry {
+        slots: move ordered_slots
+        groups: move groups
+        bindings: move bindings
+        revision: revision
+        loaded_asset_files: b.loaded_files
+    }
+}
+
+priv fn sort_slot_indices(raw_slots: [SlotType], mut idxs: Vec<u64>) {
+    let i: u64 = 1u64
+    while i < idxs.len() {
+        let j: u64 = i
+        while j > 0u64 {
+            let a: u64 = idxs[j]
+            let prev: u64 = idxs[j - 1u64]
+            if slot_before(raw_slots[a].order, raw_slots[a].name, raw_slots[prev].order, raw_slots[prev].name) {
+                idxs[j] = prev
+                idxs[j - 1u64] = a
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn append_binding_draft(
+    mut out: Vec<EntityBindingRule>,
+    slots: [SlotType],
+    draft: RawBindingDraft,
+    enforce_strict_full: bool,
+) {
+    let valid_names: Vec<str> = []
+    let valid_hashes: Vec<u64> = []
+    for si in 0u64..draft.slots.len() {
+        let want: str = draft.slots[si]
+        for ri in 0u64..slots.len() {
+            if slots[ri].name == want {
+                if enforce_strict_full && slots[ri].props.strict_mode == .Full {
+                    break
+                }
+                if !u64_slice_contains(valid_hashes.view_of(), slots[ri].name_hash) {
+                    valid_names.push(slots[ri].name.clone())
+                    valid_hashes.push(slots[ri].name_hash)
+                }
+                break
+            }
+        }
+    }
+    if valid_hashes.is_empty() { return }
+    for ei in 0u64..draft.entities.len() {
+        let raw_e: str = draft.entities[ei]
+        let is_tag: bool = raw_e.starts_with("#")
+        let target: str = if is_tag { raw_e[1u64..raw_e.len()].clone() } else { raw_e.clone() }
+        let th: u64 = prim.id_hash_full(target)
+        let found: Option<u64> = .None
+        for oi in 0u64..out.len() {
+            if out[oi].is_tag == is_tag && out[oi].target_hash == th {
+                found = .Some(oi)
+                break
+            }
+        }
+        if found is .Some(oi) {
+            for k in 0u64..valid_hashes.len() {
+                if !u64_slice_contains(out[oi].slot_hashes.view_of(), valid_hashes[k]) {
+                    out[oi].slot_hashes.push(valid_hashes[k])
+                    out[oi].slot_names.push(valid_names[k].clone())
+                }
+            }
+        } else {
+            let sh: Vec<u64> = []
+            for k in 0u64..valid_hashes.len() { sh.push(valid_hashes[k]) }
+            out.push(EntityBindingRule {
+                target: move target
+                target_hash: th
+                is_tag: is_tag
+                slot_hashes: move sh
+                slot_names: clone_str_vec(valid_names.view_of())
+            })
+        }
+    }
+}
+
+/// Seeds the exact 23 upstream `data/accessories/accessories/{slot,group,entity}/*.json` defaults
+/// into `b` (used by pure tests and as fallback when a bare `SimHost` has no `.clot` VFS mounted).
+pub fn registry_builder_seed_defaults(mut b: SlotRegistryBuilder) {
+    let _ = registry_builder_apply_slot_json(mut b, "anklet", "{\"replace\":false,\"amount\":1,\"operation\":\"set\",\"order\":1000,\"icon\":\"accessories:container/slot/anklet\",\"validators\":[\"accessories:tag\",\"accessories:component\",\"accessories:attribute\"]}")
+    let _ = registry_builder_apply_slot_json(mut b, "back", "{\"replace\":false,\"amount\":1,\"operation\":\"set\",\"order\":800,\"icon\":\"accessories:container/slot/back\",\"validators\":[\"accessories:tag\",\"accessories:component\",\"accessories:attribute\",\"accessories:elytra_item\",\"accessories:banner_item\"]}")
+    let _ = registry_builder_apply_slot_json(mut b, "belt", "{\"replace\":false,\"amount\":1,\"operation\":\"set\",\"order\":1000,\"icon\":\"accessories:container/slot/belt\",\"validators\":[\"accessories:tag\",\"accessories:component\",\"accessories:attribute\"]}")
+    let _ = registry_builder_apply_slot_json(mut b, "cape", "{\"replace\":false,\"amount\":1,\"operation\":\"set\",\"order\":900,\"icon\":\"accessories:container/slot/cape\",\"validators\":[\"accessories:tag\",\"accessories:component\",\"accessories:attribute\",\"accessories:elytra_item\",\"accessories:banner_item\"]}")
+    let _ = registry_builder_apply_slot_json(mut b, "charm", "{\"replace\":false,\"amount\":1,\"operation\":\"set\",\"order\":1000,\"icon\":\"accessories:container/slot/charm\",\"validators\":[\"accessories:tag\",\"accessories:component\",\"accessories:attribute\",\"accessories:totem_item\"]}")
+    let _ = registry_builder_apply_slot_json(mut b, "face", "{\"replace\":false,\"amount\":1,\"operation\":\"set\",\"order\":900,\"icon\":\"accessories:container/slot/face\",\"validators\":[\"accessories:tag\",\"accessories:component\",\"accessories:attribute\"]}")
+    let _ = registry_builder_apply_slot_json(mut b, "hand", "{\"replace\":false,\"amount\":2,\"operation\":\"set\",\"order\":900,\"icon\":\"accessories:container/slot/hand\",\"validators\":[\"accessories:tag\",\"accessories:component\",\"accessories:attribute\"]}")
+    let _ = registry_builder_apply_slot_json(mut b, "hat", "{\"replace\":false,\"amount\":1,\"operation\":\"set\",\"order\":1000,\"icon\":\"accessories:container/slot/hat\",\"validators\":[\"accessories:tag\",\"accessories:component\",\"accessories:banner_item\",\"accessories:attribute\"]}")
+    let _ = registry_builder_apply_slot_json(mut b, "necklace", "{\"replace\":false,\"amount\":1,\"operation\":\"set\",\"order\":1000,\"icon\":\"accessories:container/slot/necklace\",\"validators\":[\"accessories:tag\",\"accessories:component\",\"accessories:attribute\"]}")
+    let _ = registry_builder_apply_slot_json(mut b, "ring", "{\"replace\":false,\"amount\":2,\"operation\":\"set\",\"order\":800,\"icon\":\"accessories:container/slot/ring\",\"validators\":[\"accessories:tag\",\"accessories:component\",\"accessories:attribute\"]}")
+    let _ = registry_builder_apply_slot_json(mut b, "shoes", "{\"replace\":false,\"amount\":1,\"operation\":\"set\",\"order\":900,\"icon\":\"accessories:container/slot/shoes\",\"validators\":[\"accessories:tag\",\"accessories:component\",\"accessories:attribute\"]}")
+    let _ = registry_builder_apply_slot_json(mut b, "wrist", "{\"replace\":false,\"amount\":1,\"operation\":\"set\",\"order\":1000,\"icon\":\"accessories:container/slot/wrist\",\"validators\":[\"accessories:tag\",\"accessories:component\",\"accessories:attribute\"]}")
+
+    let _ = registry_builder_apply_group_json(mut b, "arm", "{\"replace\":false,\"order\":60,\"slots\":[\"hand\",\"ring\",\"wrist\"],\"icon\":\"accessories:container/slot/group/arm\"}")
+    let _ = registry_builder_apply_group_json(mut b, "chest", "{\"replace\":false,\"order\":80,\"slots\":[\"necklace\",\"cape\",\"back\"],\"icon\":\"accessories:container/slot/group/chest\"}")
+    let _ = registry_builder_apply_group_json(mut b, "feet", "{\"replace\":false,\"order\":20,\"slots\":[\"shoes\",\"anklet\"],\"icon\":\"accessories:container/slot/group/feet\"}")
+    let _ = registry_builder_apply_group_json(mut b, "head", "{\"replace\":false,\"order\":100,\"slots\":[\"hat\",\"face\"],\"icon\":\"accessories:container/slot/group/head\"}")
+    let _ = registry_builder_apply_group_json(mut b, "leg", "{\"replace\":false,\"order\":40,\"slots\":[\"belt\"],\"icon\":\"accessories:container/slot/group/leg\"}")
+    let _ = registry_builder_apply_group_json(mut b, "misc", "{\"replace\":false,\"order\":120,\"slots\":[\"charm\"],\"icon\":\"accessories:container/slot/group/misc\"}")
+    let _ = registry_builder_apply_group_json(mut b, "unsorted", "{\"replace\":false,\"order\":10,\"slots\":[],\"icon\":\"accessories:container/slot/group/unknown\"}")
+
+    let _ = registry_builder_apply_entity_json(mut b, "accessories:default", "{\"replace\":false,\"entities\":[\"#accessories:defaulted_targets\"],\"slots\":[\"hat\",\"face\",\"necklace\",\"cape\",\"back\",\"hand\",\"ring\",\"wrist\",\"belt\",\"anklet\",\"shoes\",\"charm\"]}")
+    let _ = registry_builder_apply_entity_json(mut b, "accessories:cosmetic_armor", "{\"replace\":false,\"entities\":[\"#accessories:cosmetic_armor_targets\"],\"slots\":[\"accessories_cosmetics:head\",\"accessories_cosmetics:chest\",\"accessories_cosmetics:legs\",\"accessories_cosmetics:feet\"]}")
+    let _ = registry_builder_apply_entity_json(mut b, "accessories:cosmetic_animal_armor", "{\"replace\":false,\"entities\":[\"#accessories:cosmetic_animal_armor_targets\"],\"slots\":[\"accessories_cosmetics:animal_body\"]}")
+    let _ = registry_builder_apply_entity_json(mut b, "accessories:cosmetic_saddle", "{\"replace\":false,\"entities\":[\"#accessories:cosmetic_saddle_targets\"],\"slots\":[\"accessories_cosmetics:saddle\"]}")
+}
+
+/// Builds the default `SlotRegistry` with `modifiers` applied (pure, no SDK services needed).
+pub fn build_default_registry(modifiers: [SlotAmountModifier], revision: u64) -> SlotRegistry {
+    let b: SlotRegistryBuilder = registry_builder_new()
+    registry_builder_seed_defaults(mut b)
+    registry_builder_finish(mut b, modifiers, revision)
+}
+
+priv fn read_vfs_json(path: str) -> Option<Vec<u8>> needs { marrow.Assets } {
+    let h: u64 = prim.id_hash_full(path)
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Assets.read_asset(h, mut empty)
+    if total <= 0i64 || total.to_u64() > MAX_DATA_JSON_BYTES {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Assets.read_asset(h, mut buf.view_of_mut())
+    if got != total {
+        return .None
+    }
+    .Some(move buf)
+}
+
+/// Loads `data/accessories/accessories/{slot,group,entity}/*.json` from the mounted `.clot` VFS.
+/// Falls back to `registry_builder_seed_defaults` only when zero VFS files are mounted (bare `SimHost`).
+pub fn load_registry_from_assets(
+    modifiers: [SlotAmountModifier],
+    revision: u64,
+) -> SlotRegistry needs { marrow.Assets, marrow.Core } {
+    let b: SlotRegistryBuilder = registry_builder_new()
+    let slot_stems: [str; 12] = [
+        "anklet", "back", "belt", "cape", "charm", "face",
+        "hand", "hat", "necklace", "ring", "shoes", "wrist",
+    ]
+    let group_stems: [str; 7] = [
+        "arm", "chest", "feet", "head", "leg", "misc", "unsorted",
+    ]
+    let entity_stems: [str; 4] = [
+        "default", "cosmetic_armor", "cosmetic_animal_armor", "cosmetic_saddle",
+    ]
+
+    for i in 0u64..12u64 {
+        let stem: str = slot_stems[i]
+        let path: str = "data/accessories/accessories/slot/$stem.json"
+        if read_vfs_json(path) is .Some(bytes) {
+            if registry_builder_apply_slot_json(mut b, stem, bytes.view_of()) {
+                b.loaded_files += 1u32
+            } else {
+                marrow.Core.log(.Warn, "[Accessories] Failed to parse slot JSON: $path")
+            }
+        }
+    }
+    for i in 0u64..7u64 {
+        let stem: str = group_stems[i]
+        let path: str = "data/accessories/accessories/group/$stem.json"
+        if read_vfs_json(path) is .Some(bytes) {
+            if registry_builder_apply_group_json(mut b, stem, bytes.view_of()) {
+                b.loaded_files += 1u32
+            } else {
+                marrow.Core.log(.Warn, "[Accessories] Failed to parse group JSON: $path")
+            }
+        }
+    }
+    for i in 0u64..4u64 {
+        let stem: str = entity_stems[i]
+        let path: str = "data/accessories/accessories/entity/$stem.json"
+        let key: str = "accessories:$stem"
+        if read_vfs_json(path) is .Some(bytes) {
+            if registry_builder_apply_entity_json(mut b, key, bytes.view_of()) {
+                b.loaded_files += 1u32
+            } else {
+                marrow.Core.log(.Warn, "[Accessories] Failed to parse entity binding JSON: $path")
+            }
+        }
+    }
+
+    if b.loaded_files == 0u32 {
+        registry_builder_seed_defaults(mut b)
+    }
+    registry_builder_finish(mut b, modifiers, revision)
+}
+
+// ---------------------------------------------------------------------------
+// Bounded, fail-closed JSON scanner (RFC 8259 subset used by data definitions)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn json_skip_ws(raw: [u8], mut pos: u64) {
+    while pos < raw.len() {
+        let c: u8 = raw[pos]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn json_eat(raw: [u8], mut pos: u64, ch: u8) -> bool {
+    if pos < raw.len() && raw[pos] == ch {
+        pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn json_read_bool(raw: [u8], mut pos: u64) -> Option<bool> {
+    if pos + 4u64 <= raw.len()
+        && raw[pos] == 't' && raw[pos + 1u64] == 'r' && raw[pos + 2u64] == 'u' && raw[pos + 3u64] == 'e'
+    {
+        pos += 4u64
+        return .Some(true)
+    }
+    if pos + 5u64 <= raw.len()
+        && raw[pos] == 'f' && raw[pos + 1u64] == 'a' && raw[pos + 2u64] == 'l' && raw[pos + 3u64] == 's' && raw[pos + 4u64] == 'e'
+    {
+        pos += 5u64
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn json_read_i32(raw: [u8], mut pos: u64) -> Option<i32> {
+    if pos >= raw.len() { return .None }
+    let neg: bool = false
+    if raw[pos] == '-' {
+        neg = true
+        pos += 1u64
+    }
+    if pos >= raw.len() || raw[pos] < '0' || raw[pos] > '9' {
+        return .None
+    }
+    let acc: i64 = 0i64
+    while pos < raw.len() && raw[pos] >= '0' && raw[pos] <= '9' {
+        acc = acc * 10i64 + (raw[pos] - '0').to_i64()
+        if acc > 2_147_483_648i64 {
+            return .None
+        }
+        pos += 1u64
+    }
+    let signed: i64 = if neg { 0i64 - acc } else { acc }
+    if signed < -2_147_483_648i64 || signed > 2_147_483_647i64 {
+        return .None
+    }
+    .Some(signed.to_i32())
+}
+
+priv fn json_read_str(raw: [u8], mut pos: u64) -> Option<str> {
+    if !json_eat(raw, mut pos, '"') { return .None }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while pos < raw.len() {
+        let c: u8 = raw[pos]
+        pos += 1u64
+        if c == '"' {
+            return match (try out.to_str()) {
+                .Ok { value } => .Some(move value),
+                .Err { error: _ } => .None,
+            }
+        }
+        if c < 0x20u8 { return .None }
+        if c == '\\' {
+            if pos >= raw.len() { return .None }
+            let e: u8 = raw[pos]
+            pos += 1u64
+            if e == '"' { out.push_byte('"') }
+            else if e == '\\' { out.push_byte('\\') }
+            else if e == '/' { out.push_byte('/') }
+            else if e == 'n' { out.push_byte('\n') }
+            else if e == 'r' { out.push_byte('\r') }
+            else if e == 't' { out.push_byte('\t') }
+            else { return .None }
+        } else {
+            out.push_byte(c)
+        }
+        if out.len() > 512u64 { return .None }
+    }
+    .None
+}
+
+priv fn json_read_str_array(raw: [u8], mut pos: u64) -> Option<Vec<str>> {
+    if !json_eat(raw, mut pos, '[') { return .None }
+    let out: Vec<str> = []
+    json_skip_ws(raw, mut pos)
+    if json_eat(raw, mut pos, ']') { return .Some(move out) }
+    loop {
+        if out.len() >= MAX_JSON_ARRAY_LEN { return .None }
+        let .Some(s) = json_read_str(raw, mut pos) else { return .None }
+        out.push(move s)
+        json_skip_ws(raw, mut pos)
+        if json_eat(raw, mut pos, ',') {
+            json_skip_ws(raw, mut pos)
+            continue
+        }
+        if json_eat(raw, mut pos, ']') { break }
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn json_skip_val(raw: [u8], mut pos: u64, depth: u32) -> bool {
+    if depth > MAX_JSON_DEPTH || pos >= raw.len() { return false }
+    let c: u8 = raw[pos]
+    if c == '"' {
+        return json_read_str(raw, mut pos).is_some()
+    }
+    if c == 't' || c == 'f' {
+        return json_read_bool(raw, mut pos).is_some()
+    }
+    if c == 'n' {
+        if pos + 4u64 <= raw.len() && raw[pos + 1u64] == 'u' && raw[pos + 2u64] == 'l' && raw[pos + 3u64] == 'l' {
+            pos += 4u64
+            return true
+        }
+        return false
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        while pos < raw.len() {
+            let d: u8 = raw[pos]
+            if (d >= '0' && d <= '9') || d == '-' || d == '+' || d == '.' || d == 'e' || d == 'E' {
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        return true
+    }
+    if c == '[' {
+        pos += 1u64
+        json_skip_ws(raw, mut pos)
+        if json_eat(raw, mut pos, ']') { return true }
+        let count: u64 = 0u64
+        loop {
+            if count >= MAX_JSON_ARRAY_LEN { return false }
+            if !json_skip_val(raw, mut pos, depth + 1u32) { return false }
+            count += 1u64
+            json_skip_ws(raw, mut pos)
+            if json_eat(raw, mut pos, ',') {
+                json_skip_ws(raw, mut pos)
+                continue
+            }
+            if json_eat(raw, mut pos, ']') { return true }
+            return false
+        }
+    }
+    if c == '{' {
+        pos += 1u64
+        json_skip_ws(raw, mut pos)
+        if json_eat(raw, mut pos, '}') { return true }
+        let count: u64 = 0u64
+        loop {
+            if count >= MAX_JSON_ARRAY_LEN { return false }
+            if json_read_str(raw, mut pos).is_none() { return false }
+            json_skip_ws(raw, mut pos)
+            if !json_eat(raw, mut pos, ':') { return false }
+            json_skip_ws(raw, mut pos)
+            if !json_skip_val(raw, mut pos, depth + 1u32) { return false }
+            count += 1u64
+            json_skip_ws(raw, mut pos)
+            if json_eat(raw, mut pos, ',') {
+                json_skip_ws(raw, mut pos)
+                continue
+            }
+            if json_eat(raw, mut pos, '}') { return true }
+            return false
+        }
+    }
+    false
+}

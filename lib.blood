@@ -1,0 +1,1924 @@
+namespace accessories
+
+// Unofficial Marrow port of wisp-forest/accessories (1.4.3-beta, MIT)
+// for standalone vanilla Minecraft 26.4.1.
+//
+// All mutable state lives inside `std.Box<LiveState>` anchored by SDK v3
+// `marrow.StateLease` so hook stack frames stay tiny on the 1 MiB Windows JVM
+// render thread.
+
+/// Resident mod state boxed behind `std.Box<LiveState>`.
+pub struct LiveState {
+    /// Local configuration (`config/accessories.bcfg`).
+    pub config: Config
+    /// Active server-overridden `ContentOptions` on the client (mirrors `config.content` in singleplayer).
+    pub effective_content: ContentOptions
+    /// Resolved data-driven slot types, slot groups, and entity bindings.
+    pub registry: SlotRegistry
+    /// Registered `AccessorySpec`s and custom entity-based validator rules.
+    pub validators: ValidatorTable
+    /// Stored `AccessoryComponents` bundles.
+    pub comps: ComponentStore
+    /// Server-authoritative per-UUID `EntityHolder` store.
+    pub server_holders: HolderStore
+    /// Active server-side `AccessoriesScreen` sessions (strictly session-only).
+    pub sessions: Vec<MenuSession>
+    /// Next monotonic `screen_rev` issued by the server.
+    pub next_screen_rev: u32
+    /// `true` when the master UUID index or any holder changed since the last `.msav` write.
+    pub index_dirty: bool
+    /// `true` when `on_world_load` failed to decode the master index (never overwrite corrupt save!).
+    pub index_load_failed: bool
+    /// Per-player C2S rate limiter.
+    pub rate_limiter: RateLimiter
+    /// Client-side synced `EntityHolder` cache (keyed by UUID).
+    pub client_holders: HolderStore
+    /// Client-side local player's UUID (from `SyncHolder { is_self: true }`).
+    pub client_self_uuid: Uuid128
+    /// Client-side local player's synced `PlayerOptions`.
+    pub client_options: PlayerOptions
+    /// Client-side `AccessoriesScreen` session state (never persisted).
+    pub screen: ClientScreenState
+    /// Client-side `ConfigScreen` state (never persisted).
+    pub cfg_screen: ConfigScreenState
+    /// Pending ticks to open `CONFIG_SCREEN_ID` after closing `AccessoriesScreen`.
+    pub pending_open_config_ticks: u8
+    /// Cached `minecraft:item` registry IDs and used-slot tag hits.
+    pub catalog: ItemCatalog
+    /// Cached localized UI strings.
+    pub labels: Labels
+    /// Transient HUD feedback toast.
+    pub toast: FeedbackToast
+    /// Reusable `Net.recv` buffer for C2S packets (avoids per-tick stack/heap bloat).
+    pub c2s_buf: Vec<u8>
+    /// Reusable `Net.recv` buffer for S2C packets.
+    pub s2c_buf: Vec<u8>
+    /// Whether the client has requested initial sync since last load.
+    pub client_synced: bool
+    /// Previous `Escape` key state for edge-triggered two-step close.
+    pub prev_esc_down: bool
+    /// Previous `H` key state for edge-triggered open/close (until `Input.keybind_just_pressed`, `GAP-TOP-09`).
+    pub prev_h_down: bool
+    /// Previous `E` key state for closing `AccessoriesScreen`.
+    pub prev_e_down: bool
+    /// Cached player-id -> UUID pairs for disconnect cleanup.
+    pub online_uuids: Vec<(u32, Uuid128)>
+    /// Last tick when `catalog.tagged_used_slots` was refreshed.
+    pub last_tag_refresh_tick: u64
+    /// Whether `on_world_load` has run.
+    pub world_loaded: bool
+}
+
+/// Constructs an initialized `LiveState`.
+pub fn live_state_new() -> LiveState {
+    let cfg: Config = config_default()
+    let eff: ContentOptions = content_options_clone(cfg.content)
+    let reg: SlotRegistry = build_default_registry(cfg.modifiers.view_of(), 1u64)
+    LiveState {
+        config: move cfg
+        effective_content: move eff
+        registry: move reg
+        validators: validator_table_new()
+        comps: component_store_new()
+        server_holders: holder_store_new()
+        sessions: []
+        next_screen_rev: 1u32
+        index_dirty: false
+        index_load_failed: false
+        rate_limiter: rate_limiter_new()
+        client_holders: holder_store_new()
+        client_self_uuid: uuid_zero()
+        client_options: player_options_default()
+        screen: client_screen_state_new()
+        cfg_screen: config_screen_new()
+        pending_open_config_ticks: 0u8
+        catalog: item_catalog_new()
+        labels: labels_default()
+        toast: feedback_toast_empty()
+        c2s_buf: Vec.filled<u8>(MAX_C2S_BYTES, 0u8)
+        s2c_buf: Vec.filled<u8>(MAX_S2C_BYTES, 0u8)
+        client_synced: false
+        prev_esc_down: false
+        prev_h_down: false
+        prev_e_down: false
+        online_uuids: []
+        last_tag_refresh_tick: 0u64
+        world_loaded: false
+    }
+}
+
+priv fn claim_state() -> Option<marrow.StateLease<std.Box<LiveState>>> needs { marrow.Core } {
+    marrow.state_claim<std.Box<LiveState>>() {
+        std.Box.new<LiveState>(live_state_new())
+    }
+}
+
+
+priv fn st_refresh_catalog(mut st: LiveState) needs { marrow.Data } {
+    let _ = item_catalog_refresh(mut st.catalog, st.registry)
+}
+
+priv fn st_refresh_used_slots(mut st: LiveState) needs { marrow.Data } {
+    item_catalog_refresh_used_slots(mut st.catalog, st.registry)
+}
+
+priv fn st_begin_cfg(mut st: LiveState) {
+    config_screen_begin(mut st.cfg_screen, st.config)
+}
+
+priv fn st_render_cfg(mut st: LiveState) needs { marrow.Ui } {
+    render_config_screen(mut st.cfg_screen, st.labels)
+}
+
+priv fn st_resolve_death(mut st: LiveState, hi: u64) -> DeathDropResult {
+    resolve_death_drops(
+        mut st.server_holders.holders[hi],
+        st.registry,
+        st.validators,
+        mut st.comps,
+        false,
+        st.config.content.keep_accessory_inventory,
+    )
+}
+
+priv fn st_quick_equip(
+    mut st: LiveState,
+    hi: u64,
+    mut after: [AccessoryStack],
+    hand_slot: u16,
+    is_sneak: bool,
+    is_spec: bool,
+    ctx: EngineCtx,
+    ec: PlayerEquipControl,
+) -> ClickOutcome {
+    attempt_equip_from_use(
+        mut after, hand_slot, is_sneak, is_spec,
+        mut st.server_holders.holders[hi],
+        st.registry, st.config.content, st.validators, st.comps, ctx, ec,
+    )
+}
+
+priv fn st_render_screen(
+    mut st: LiveState,
+    holder: EntityHolder,
+    pinv: [AccessoryStack],
+    is_creative: bool,
+    tlabel: str,
+    mx: f32,
+    my: f32,
+    mbtns: u32,
+) needs { marrow.Ui, marrow.Assets, marrow.Data } {
+    render_accessories_screen(
+        mut st.screen,
+        mut st.config,
+        mut st.client_options,
+        st.effective_content,
+        st.registry,
+        holder,
+        pinv,
+        st.validators,
+        st.comps,
+        st.catalog,
+        st.labels,
+        is_creative,
+        tlabel,
+        mx,
+        my,
+        mbtns,
+    )
+}
+
+priv fn clear_transient_ui(mut st: LiveState) {
+    client_screen_reset(mut st.screen)
+    st.cfg_screen.open = false
+    st.cfg_screen.any_text_focused = false
+    st.cfg_screen.want_save = false
+    st.cfg_screen.want_cancel = false
+    st.pending_open_config_ticks = 0u8
+    st.toast = feedback_toast_empty()
+    st.prev_esc_down = false
+    st.prev_h_down = false
+    st.prev_e_down = false
+    st.client_synced = false
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle & persistence hooks
+// ---------------------------------------------------------------------------
+
+/// Initializes configuration, data-driven `SlotRegistry` (from `.clot` VFS), and localized labels.
+pub fn on_init() needs { marrow.Core, marrow.Save, marrow.Assets, marrow.Data } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    sl[0u64].config = config_load()
+    sl[0u64].effective_content = content_options_clone(sl[0u64].config.content)
+    sl[0u64].registry = load_registry_from_assets(sl[0u64].config.modifiers.view_of(), 1u64)
+    sl[0u64].labels = labels_load(sl[0u64].registry)
+    sl[0u64].client_options.equip_control = sl[0u64].config.client.equip_control
+    sl[0u64].client_options.show_unused_slots = sl[0u64].config.screen.show_unused_slots
+    sl[0u64].client_options.show_crafting_grid = sl[0u64].config.screen.always_show_crafting_grid
+    st_refresh_catalog(mut sl[0u64])
+    marrow.Core.log(
+        .Info,
+        "[Accessories] init ready: slots=${sl[0u64].registry.slots.len()} groups=${sl[0u64].registry.groups.len()} bindings=${sl[0u64].registry.bindings.len()} vfs_files=${sl[0u64].registry.loaded_asset_files}",
+    )
+}
+
+/// Clears session-only UI state and drops the resident state box on shutdown.
+pub fn on_shutdown() needs { marrow.Core } {
+    if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        clear_transient_ui(mut sl[0u64])
+        sl[0u64].sessions.clear()
+        rate_limiter_clear(mut sl[0u64].rate_limiter)
+        marrow.state_release<std.Box<LiveState>>(move lease)
+    }
+    marrow.state_drop<std.Box<LiveState>>()
+}
+
+/// Reloads configuration, `SlotRegistry`, and localized labels.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Assets } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    sl[0u64].config = config_load()
+    sl[0u64].effective_content = content_options_clone(sl[0u64].config.content)
+    let next_rev: u64 = sl[0u64].registry.revision + 1u64
+    sl[0u64].registry = load_registry_from_assets(sl[0u64].config.modifiers.view_of(), next_rev)
+    sl[0u64].labels = labels_load(sl[0u64].registry)
+}
+
+/// Loads persisted per-UUID `EntityHolder`s from `.msav` and resets all session-only UI state.
+pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.Assets, marrow.Data } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    clear_transient_ui(mut sl[0u64])
+    sl[0u64].sessions.clear()
+    sl[0u64].online_uuids.clear()
+    sl[0u64].server_holders.holders.clear()
+    sl[0u64].client_holders.holders.clear()
+    sl[0u64].client_self_uuid = uuid_zero()
+    sl[0u64].index_dirty = false
+    sl[0u64].index_load_failed = false
+    rate_limiter_clear(mut sl[0u64].rate_limiter)
+
+    let next_rev: u64 = sl[0u64].registry.revision + 1u64
+    sl[0u64].registry = load_registry_from_assets(sl[0u64].config.modifiers.view_of(), next_rev)
+    sl[0u64].labels = labels_load(sl[0u64].registry)
+    st_refresh_catalog(mut sl[0u64])
+
+    let (idx_pri, pri_st) = load_save_blob_raw(BLOB_KEY_INDEX_PRI)
+    let (idx_bak, bak_st) = load_save_blob_raw(BLOB_KEY_INDEX_BAK)
+    if pri_st == 1u8 && bak_st == 1u8 {
+        sl[0u64].world_loaded = true
+        return
+    }
+    let .Some(uuids) = decode_index_envelope(idx_pri.view_of(), idx_bak.view_of()) else {
+        sl[0u64].index_load_failed = true
+        sl[0u64].world_loaded = true
+        marrow.Core.log(.Error, "[Accessories] Failed to decode .msav UUID index; refusing to overwrite.")
+        return
+    }
+    let loaded_n: u32 = 0u32
+    for i in 0u64..uuids.len() {
+        let u: Uuid128 = uuids[i]
+        let (hp, hps) = load_save_blob_raw(holder_blob_key(u, false))
+        let (hb, hbs) = load_save_blob_raw(holder_blob_key(u, true))
+        if hps == 1u8 && hbs == 1u8 { continue }
+        // Tag JVM-originated meta_ids without embedded MCP1 bytes as unresolved (GAP-ACC-08).
+        match decode_holder_envelope(hp.view_of(), hb.view_of(), true) {
+            .Some(dec) => {
+                if dec.recovered_from_backup {
+                    marrow.Core.log(.Warn, "[Accessories] Recovered holder (${u.hi}:${u.lo}) from backup blob.")
+                }
+                if sl[0u64].server_holders.holders.len() < MAX_ENTITY_HOLDERS {
+                    sl[0u64].server_holders.holders.push(dec.holder)
+                    loaded_n += 1u32
+                }
+            },
+            .None => {
+                marrow.Core.log(.Error, "[Accessories] Corrupt holder blob for (${u.hi}:${u.lo}); locking against overwrite.")
+                let poisoned: EntityHolder = entity_holder_new(u, prim.id_hash_full("minecraft:player"))
+                poisoned.load_failed = true
+                if sl[0u64].server_holders.holders.len() < MAX_ENTITY_HOLDERS {
+                    sl[0u64].server_holders.holders.push(move poisoned)
+                }
+            },
+        }
+    }
+    sl[0u64].world_loaded = true
+    marrow.Core.log(.Info, "[Accessories] Loaded $loaded_n entity holder(s) from .msav.")
+}
+
+/// Flushes dirty per-UUID `EntityHolder`s and the master UUID index into checksummed `.msav` blobs.
+pub fn on_world_save() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    flush_dirty_saves(mut sl[0u64], marrow.Core.tick())
+}
+
+priv fn flush_dirty_saves(mut st: LiveState, tick: u64) needs { marrow.Core, marrow.Save } {
+    let empty_mcp: [SavedMcp1Entry; 0] = []
+    let saved_any: bool = false
+    for i in 0u64..st.server_holders.holders.len() {
+        if !st.server_holders.holders[i].dirty || st.server_holders.holders[i].load_failed {
+            continue
+        }
+        let u: Uuid128 = st.server_holders.holders[i].uuid
+        if encode_holder_envelope(st.server_holders.holders[i], tick, empty_mcp) is .Some(enc) {
+            if write_save_blob_with_backup(holder_blob_key(u, false), holder_blob_key(u, true), enc.view_of()) {
+                st.server_holders.holders[i].dirty = false
+                saved_any = true
+            } else {
+                marrow.Core.log(.Warn, "[Accessories] save_blob rejected holder (${u.hi}:${u.lo}).")
+            }
+        }
+    }
+    if (st.index_dirty || saved_any) && !st.index_load_failed {
+        let uuids: Vec<Uuid128> = Vec.with_capacity<Uuid128>(st.server_holders.holders.len())
+        for i in 0u64..st.server_holders.holders.len() {
+            uuids.push(st.server_holders.holders[i].uuid)
+        }
+        if encode_index_envelope(uuids.view_of(), tick) is .Some(enc) {
+            if write_save_blob_with_backup(BLOB_KEY_INDEX_PRI, BLOB_KEY_INDEX_BAK, enc.view_of()) {
+                st.index_dirty = false
+                saved_any = true
+            }
+        }
+    }
+    if saved_any {
+        marrow.Save.mark_dirty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Player inventory & entity helpers (server)
+// ---------------------------------------------------------------------------
+
+priv fn player_uuid_of(mut st: LiveState, player_id: u32) -> Uuid128 needs { marrow.WorldRead } {
+    if player_id == 0u32 { return uuid_zero() }
+    if marrow.WorldRead.player_uuid(player_id) is .Some((hi, lo)) {
+        let u: Uuid128 = Uuid128 { hi: hi, lo: lo }
+        if !uuid_is_zero(u) {
+            remember_online_uuid(mut st, player_id, u)
+            return u
+        }
+    }
+    for i in 0u64..st.online_uuids.len() {
+        if st.online_uuids[i].0 == player_id {
+            return st.online_uuids[i].1
+        }
+    }
+    // Deterministic fallback only when a bare SimHost player has no UUID set.
+    let fb: Uuid128 = Uuid128 { hi: 0x4143_4353_5349_4D00u64, lo: player_id.to_u64() }
+    remember_online_uuid(mut st, player_id, fb)
+    fb
+}
+
+priv fn remember_online_uuid(mut st: LiveState, player_id: u32, u: Uuid128) {
+    for i in 0u64..st.online_uuids.len() {
+        if st.online_uuids[i].0 == player_id {
+            st.online_uuids[i] = (player_id, u)
+            return
+        }
+    }
+    if st.online_uuids.len() < 512u64 {
+        st.online_uuids.push((player_id, u))
+    }
+}
+
+priv fn forget_online_uuid(mut st: LiveState, player_id: u32) {
+    let i: u64 = 0u64
+    while i < st.online_uuids.len() {
+        if st.online_uuids[i].0 == player_id {
+            let last: u64 = st.online_uuids.len() - 1u64
+            if i != last { st.online_uuids[i] = st.online_uuids[last] }
+            let _ = try st.online_uuids.pop()
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn read_player_stack(
+    mut cat: ItemCatalog,
+    player_id: u32,
+    slot: u16,
+) -> AccessoryStack needs { marrow.WorldRead, marrow.Data } {
+    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+    if marrow.stack_handle_is_empty(sh) {
+        return stack_empty()
+    }
+    let ih: u64 = sh.key.bits
+    let meta_id: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    let cnt: u32 = if sh.amount <= 0i64 { 0u32 } else if sh.amount > 99i64 { 100u32 } else { sh.amount.to_u32() }
+    let out: AccessoryStack = AccessoryStack {
+        item_hash: ih
+        meta_id: meta_id
+        count: cnt
+        damage: 0u32
+        max_damage: 0u32
+        comp_id: 0u32
+        max_stack: 64u16
+        flags: 0u16
+        equip_slot: 0u8
+    }
+    if meta_id == META_ID_INVALID || cnt == 0u32 || cnt > VANILLA_MAX_STACK {
+        return out
+    }
+    let is_book: bool = ih == prim.id_hash_full("minecraft:enchanted_book")
+    if marrow.WorldRead.player_item_details(player_id, slot) is .Some(det) {
+        if det.max_stack >= 1u32 && det.max_stack <= 99u32 {
+            out.max_stack = det.max_stack.to_u16()
+        }
+        out.damage = det.damage
+        out.max_damage = det.max_damage
+        out.equip_slot = marrow.item_equippable_slot(det.flags)
+        if (det.flags & marrow.ITEM_FLAG_GLINT) != 0u32 { out.flags = out.flags | STACK_FLAG_GLINT }
+        if (det.flags & marrow.ITEM_FLAG_UNBREAKABLE) != 0u32 { out.flags = out.flags | STACK_FLAG_UNBREAKABLE }
+        if (det.flags & marrow.ITEM_FLAG_CUSTOM_NAME) != 0u32 { out.flags = out.flags | STACK_FLAG_CUSTOM_NAME }
+        // Do not treat `STORED_ENCHANTMENTS` on an enchanted book as active curses.
+        if det.enchant_count > 0u32 && !(is_book && (det.flags & marrow.ITEM_FLAG_STORED_ENCHANTS) != 0u32) {
+            let enchs: [marrow.ItemEnchantment; 32] = [marrow.item_enchantment_empty(); 32]
+            let en: u32 = marrow.WorldRead.player_item_enchantments(player_id, slot, mut enchs)
+            let h_bind: u64 = prim.id_hash_full("minecraft:binding_curse")
+            let h_van: u64 = prim.id_hash_full("minecraft:vanishing_curse")
+            let lim: u64 = if en.to_u64() < 32u64 { en.to_u64() } else { 32u64 }
+            for ei in 0u64..lim {
+                if enchs[ei].level > 0u32 {
+                    if enchs[ei].hash == h_bind { out.flags = out.flags | STACK_FLAG_BINDING_CURSE }
+                    if enchs[ei].hash == h_van { out.flags = out.flags | STACK_FLAG_VANISHING_CURSE }
+                }
+            }
+        }
+        let nbuf: [u8; 128] = [0u8; 128]
+        let nl: u32 = marrow.WorldRead.player_item_text(player_id, slot, marrow.ITEM_TEXT_DISPLAY_NAME, 0u32, mut nbuf)
+        if nl > 0u32 && nl.to_u64() <= 128u64 {
+            if (try std.text.from_utf8_slice(nbuf[0u64..nl.to_u64()])) is .Ok { value } {
+                item_catalog_remember_name(mut cat, ih, meta_id, value)
+            }
+        }
+    }
+    enrich_stack_tags(out)
+}
+
+priv fn enrich_stack_tags(st: AccessoryStack) -> AccessoryStack needs { marrow.Data } {
+    if stack_is_empty(st) { return st }
+    let out: AccessoryStack = st
+    let rk: resource.ResourceKey = resource.key_from_bits(st.item_hash)
+    if marrow.Data.tag_has(prim.id_hash_full("minecraft:banners"), rk) {
+        out.flags = out.flags | STACK_FLAG_BANNER
+    }
+    if marrow.Data.tag_has(prim.id_hash_full("minecraft:piglin_safe_armor"), rk) {
+        out.flags = out.flags | STACK_FLAG_PIGLIN_SAFE
+    }
+    if marrow.Data.tag_has(prim.id_hash_full("minecraft:freeze_immune_wearables"), rk) {
+        out.flags = out.flags | STACK_FLAG_FREEZE_IMMUNE
+    }
+    if marrow.Data.tag_has(prim.id_hash_full("minecraft:gaze_disguise_equipment"), rk) {
+        out.flags = out.flags | STACK_FLAG_GAZE_DISGUISE
+    }
+    if marrow.Data.tag_has(prim.id_hash_full("accessories:valid_glider_equip"), rk) {
+        out.flags = out.flags | STACK_FLAG_TAG_GLIDER
+    }
+    if marrow.Data.tag_has(prim.id_hash_full("accessories:valid_totem_equip"), rk) {
+        out.flags = out.flags | STACK_FLAG_TAG_TOTEM
+    }
+    if marrow.Data.tag_has(prim.id_hash_full("accessories:any"), rk)
+        || marrow.Data.tag_has(prim.id_hash_full("accessories:all"), rk)
+    {
+        out.flags = out.flags | STACK_FLAG_TAG_ANY
+    }
+    if st.item_hash == prim.id_hash_full("minecraft:elytra") {
+        out.flags = out.flags | STACK_FLAG_GLIDER
+    }
+    if st.item_hash == prim.id_hash_full("minecraft:totem_of_undying") {
+        out.flags = out.flags | STACK_FLAG_DEATH_PROTECTION
+    }
+    out
+}
+
+priv fn snapshot_player_inv(
+    mut cat: ItemCatalog,
+    player_id: u32,
+) -> Vec<AccessoryStack> needs { marrow.WorldRead, marrow.Data } {
+    let inv: Vec<AccessoryStack> = Vec.with_capacity<AccessoryStack>(PLAYER_INV_SLOTS)
+    for i in 0u64..PLAYER_INV_SLOTS {
+        inv.push(read_player_stack(mut cat, player_id, i.to_u16()))
+    }
+    inv
+}
+
+/// Writes only changed slots from `after` back to `WorldWrite.set_player_slot`.
+/// If any write is rejected, rolls back earlier writes and returns `false`.
+priv fn commit_player_inv(
+    player_id: u32,
+    before: [AccessoryStack],
+    after: [AccessoryStack],
+) -> bool needs { marrow.WorldWrite } {
+    let written: Vec<u64> = []
+    for i in 0u64..PLAYER_INV_SLOTS {
+        if before[i] != after[i] {
+            if !marrow.WorldWrite.set_player_slot(player_id, i.to_u16(), stack_to_handle(after[i])) {
+                // Roll back previously committed slots in this click.
+                for k in 0u64..written.len() {
+                    let wi: u64 = written[k]
+                    let _ = marrow.WorldWrite.set_player_slot(player_id, wi.to_u16(), stack_to_handle(before[wi]))
+                }
+                return false
+            }
+            written.push(i)
+        }
+    }
+    true
+}
+
+priv fn spawn_drops(dim: i32, pos: marrow.Vec3d, drops: [AccessoryStack]) needs { marrow.WorldWrite } {
+    for i in 0u64..drops.len() {
+        let st: AccessoryStack = drops[i]
+        if stack_is_empty(st) || stack_is_poisoned(st) || stack_is_meta_unresolved(st) { continue }
+        let rk: resource.ResourceKey = stack_to_drop_key(st)
+        if !resource.key_is_empty(rk) {
+            let _ = marrow.WorldWrite.drop_item(dim, pos, resource.stack_new(rk, st.count.to_i64()))
+        }
+    }
+}
+
+priv fn give_or_drop_stacks(
+    mut cat: ItemCatalog,
+    player_id: u32,
+    stacks: [AccessoryStack],
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if stacks.is_empty() { return }
+    let before: Vec<AccessoryStack> = snapshot_player_inv(mut cat, player_id)
+    let after: Vec<AccessoryStack> = Vec.with_capacity<AccessoryStack>(PLAYER_INV_SLOTS)
+    for i in 0u64..PLAYER_INV_SLOTS { after.push(before[i]) }
+    let overflow: Vec<AccessoryStack> = []
+    for i in 0u64..stacks.len() {
+        let rem: AccessoryStack = insert_into_player_inv(mut after.view_of_mut(), stacks[i], true)
+        if !stack_is_empty(rem) { overflow.push(rem) }
+    }
+    let dim: i32 = marrow.WorldRead.player_dim(player_id)
+    let pos: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+    if commit_player_inv(player_id, before.view_of(), after.view_of()) {
+        spawn_drops(dim, pos, overflow.view_of())
+    } else {
+        spawn_drops(dim, pos, stacks)
+    }
+}
+
+priv fn collect_live_tag_hits(reg: SlotRegistry, items: [AccessoryStack], mut out: Vec<TagPair>) needs { marrow.Data } {
+    for ii in 0u64..items.len() {
+        let ih: u64 = items[ii].item_hash
+        if ih == 0u64 { continue }
+        let rk: resource.ResourceKey = resource.key_from_bits(ih)
+        for ri in 0u64..reg.slots.len() {
+            let th: u64 = reg.slots[ri].tag_hash
+            if marrow.Data.tag_has(th, rk) {
+                out.push(TagPair { tag_hash: th, entry_hash: ih })
+            }
+        }
+    }
+}
+
+priv fn ensure_holder_synced(
+    mut st: LiveState,
+    uuid: Uuid128,
+    entity_type_hash: u64,
+    mut evicted: Vec<AccessoryStack>,
+) -> Option<u64> needs { marrow.Data } {
+    let prev_len: u64 = st.server_holders.holders.len()
+    let .Some(hi) = holder_store_get_or_create(mut st.server_holders, uuid, entity_type_hash) else {
+        return .None
+    }
+    if st.server_holders.holders.len() != prev_len {
+        st.index_dirty = true
+    }
+    if st.server_holders.holders[hi].load_failed {
+        return .Some(hi)
+    }
+    let bound: Vec<u64> = registry_entity_slot_indices_live(st.registry, entity_type_hash)
+    let _ = holder_sync_to_slots(mut st.server_holders.holders[hi], st.registry, bound.view_of(), mut evicted)
+    .Some(hi)
+}
+
+priv fn send_s2c(player_id: u32, pkt: S2cPacket) needs { marrow.Net } {
+    if player_id == 0u32 { return }
+    let bytes: Vec<u8> = encode_s2c(pkt)
+    if bytes.len() <= MAX_S2C_BYTES {
+        let _ = marrow.Net.send_player(player_id, chan_s2c(), bytes.view_of())
+    }
+}
+
+priv fn send_holder_to_tracking_and_self(
+    player_id: u32,
+    entity_id: u32,
+    dim: i32,
+    pos: marrow.Vec3d,
+    holder: EntityHolder,
+    is_self: bool,
+) needs { marrow.Net } {
+    let self_pkt: Vec<u8> = encode_s2c(.SyncHolder {
+        entity_id: entity_id
+        is_self: is_self
+        holder: entity_holder_clone(holder)
+    })
+    if player_id != 0u32 && self_pkt.len() <= MAX_S2C_BYTES {
+        let _ = marrow.Net.send_player(player_id, chan_s2c(), self_pkt.view_of())
+    }
+    let tr_pkt: Vec<u8> = encode_s2c(.SyncHolder {
+        entity_id: entity_id
+        is_self: false
+        holder: entity_holder_clone(holder)
+    })
+    if tr_pkt.len() <= MAX_S2C_BYTES {
+        let cx: i32 = std.f64.floor(pos.x / 16.0f64).to_i32()
+        let cz: i32 = std.f64.floor(pos.z / 16.0f64).to_i32()
+        let _ = marrow.Net.send_tracking(dim, cx, cz, chan_s2c(), tr_pkt.view_of())
+    }
+}
+
+priv fn send_session_sync(sess: MenuSession, open: bool) needs { marrow.Net } {
+    send_s2c(sess.player_id, .SyncSession {
+        open: open
+        screen_rev: sess.screen_rev
+        target_uuid: sess.target_uuid
+        target_entity_bits: sess.target_entity_bits
+        target_type_hash: sess.target_type_hash
+        is_self: sess.player_uuid == sess.target_uuid
+        carried: sess.carried
+        craft: sess.craft
+        craft_out: sess.craft_out
+    })
+}
+
+priv fn send_feedback(player_id: u32, is_error: bool, msg: str) needs { marrow.Core, marrow.Net } {
+    marrow.Core.log(if is_error { .Warn } else { .Info }, "[Accessories] $msg")
+    if player_id != 0u32 {
+        send_s2c(player_id, .Feedback { is_error: is_error, text: msg.clone() })
+    }
+}
+
+priv fn find_session(st: LiveState, player_id: u32) -> Option<u64> {
+    for i in 0u64..st.sessions.len() {
+        if st.sessions[i].player_id == player_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn close_player_session(
+    mut st: LiveState,
+    player_id: u32,
+    call_host_close: bool,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let .Some(si) = find_session(st, player_id) else { return }
+    let sess: MenuSession = MenuSession {
+        player_id: st.sessions[si].player_id
+        player_uuid: st.sessions[si].player_uuid
+        target_uuid: st.sessions[si].target_uuid
+        target_entity_bits: st.sessions[si].target_entity_bits
+        target_type_hash: st.sessions[si].target_type_hash
+        screen_rev: st.sessions[si].screen_rev
+        carried: st.sessions[si].carried
+        craft: st.sessions[si].craft
+        craft_out: st.sessions[si].craft_out
+        admin_override: st.sessions[si].admin_override
+    }
+    let last: u64 = st.sessions.len() - 1u64
+    if si != last {
+        st.sessions[si] = MenuSession {
+            player_id: st.sessions[last].player_id
+            player_uuid: st.sessions[last].player_uuid
+            target_uuid: st.sessions[last].target_uuid
+            target_entity_bits: st.sessions[last].target_entity_bits
+            target_type_hash: st.sessions[last].target_type_hash
+            screen_rev: st.sessions[last].screen_rev
+            carried: st.sessions[last].carried
+            craft: st.sessions[last].craft
+            craft_out: st.sessions[last].craft_out
+            admin_override: st.sessions[last].admin_override
+        }
+    }
+    let _ = try st.sessions.pop()
+
+    // Refund carried + 2x2 crafting grid into player inventory (overflow dropped in-world).
+    let before: Vec<AccessoryStack> = snapshot_player_inv(mut st.catalog, player_id)
+    let after: Vec<AccessoryStack> = Vec.with_capacity<AccessoryStack>(PLAYER_INV_SLOTS)
+    for i in 0u64..PLAYER_INV_SLOTS { after.push(before[i]) }
+    let orig_car: AccessoryStack = sess.carried
+    let orig_craft: [AccessoryStack; 4] = sess.craft
+    let drops: Vec<AccessoryStack> = []
+    let had_any: bool = refund_session_stacks(mut sess, mut after.view_of_mut(), mut drops)
+    if had_any {
+        let dim: i32 = marrow.WorldRead.player_dim(player_id)
+        let pos: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+        if commit_player_inv(player_id, before.view_of(), after.view_of()) {
+            spawn_drops(dim, pos, drops.view_of())
+        } else {
+            // If player inventory write failed (e.g. disconnecting), drop all original held stacks.
+            let fallback_drops: [AccessoryStack; 5] = [orig_car, orig_craft[0u64], orig_craft[1u64], orig_craft[2u64], orig_craft[3u64]]
+            spawn_drops(dim, pos, fallback_drops)
+        }
+    }
+    send_session_sync(sess, false)
+    if call_host_close {
+        let _ = marrow.WorldWrite.close_screen(player_id)
+    }
+}
+
+priv fn open_player_session(
+    mut st: LiveState,
+    player_id: u32,
+    target_entity_bits: u64,
+    target_look_entity: bool,
+    admin_override: bool,
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    if player_id == 0u32 { return false }
+    let vitals: Option<marrow.PlayerVitals> = marrow.WorldRead.player_vitals(player_id)
+    if vitals is .Some(v) {
+        if (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 || v.game_mode == marrow.GAME_MODE_SPECTATOR {
+            return false
+        }
+    }
+    let puuid: Uuid128 = player_uuid_of(mut st, player_id)
+    let p_type: u64 = prim.id_hash_full("minecraft:player")
+    let p_dim: i32 = marrow.WorldRead.player_dim(player_id)
+    let p_pos: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+
+    let eff_bits: u64 = target_entity_bits
+    if eff_bits == 0u64 && target_look_entity {
+        if vitals is .Some(v) {
+            if v.target_kind == marrow.TARGET_ENTITY && v.target_entity != ai.ENTITY_NULL {
+                eff_bits = v.target_entity.bits
+            }
+        }
+        if eff_bits == 0u64 { return false }
+    }
+
+    let t_uuid: Uuid128 = puuid
+    let t_type: u64 = p_type
+    let is_self: bool = true
+    if eff_bits != 0u64 && eff_bits != player_id.to_u64() {
+        let eid: ai.EntityId = ai.EntityId { bits: eff_bits }
+        let .Some(einfo) = marrow.WorldRead.entity_get(eid) else { return false }
+        if (einfo.flags & marrow.ENTITY_FLAG_DEAD) != 0u32 || einfo.dim != p_dim {
+            return false
+        }
+        if !admin_override {
+            let dx: f64 = einfo.pos.x - p_pos.x
+            let dy: f64 = einfo.pos.y - p_pos.y
+            let dz: f64 = einfo.pos.z - p_pos.z
+            if dx * dx + dy * dy + dz * dz > DEFAULT_ENTITY_REACH * DEFAULT_ENTITY_REACH {
+                return false
+            }
+        }
+        let rk: resource.ResourceKey = resource.key_from_bits(einfo.type_hash)
+        let bl: bool = marrow.Data.tag_has(prim.id_hash_full("accessories:modifiable_entity_accessories_blacklist"), rk)
+        let wl: bool = marrow.Data.tag_has(prim.id_hash_full("accessories:modifiable_entity_accessories_whitelist"), rk)
+            || builtin_entity_tag_has(prim.id_hash_full("accessories:modifiable_entity_accessories_whitelist"), einfo.type_hash)
+        // OwnableEntity.getOwner awaits GAP-ACC-09; fail closed to `false` for non-whitelisted entities.
+        if !can_modify_entity(false, bl, false, wl, admin_override) {
+            return false
+        }
+        let bound: Vec<u64> = registry_entity_slot_indices_live(st.registry, einfo.type_hash)
+        if bound.is_empty() { return false }
+        let .Some((ehi, elo)) = marrow.WorldRead.entity_uuid(eid) else { return false }
+        t_uuid = Uuid128 { hi: ehi, lo: elo }
+        t_type = einfo.type_hash
+        is_self = false
+    }
+
+    // Close & refund any prior session cleanly first.
+    close_player_session(mut st, player_id, false)
+
+    let evicted: Vec<AccessoryStack> = []
+    let .Some(hi) = ensure_holder_synced(mut st, t_uuid, t_type, mut evicted) else { return false }
+    if !evicted.is_empty() {
+        give_or_drop_stacks(mut st.catalog, player_id, evicted.view_of())
+    }
+    if st.server_holders.holders[hi].load_failed {
+        send_feedback(player_id, true, "Accessory save data is corrupt; locked to prevent data loss.")
+        return false
+    }
+
+    let rev: u32 = st.next_screen_rev
+    st.next_screen_rev = if rev == 0xFFFF_FFFFu32 { 1u32 } else { rev + 1u32 }
+    let sess: MenuSession = menu_session_new(
+        player_id, puuid, t_uuid, if is_self { 0u64 } else { eff_bits }, t_type, rev, admin_override,
+    )
+    // Transfer any carried stack from the player's currently open vanilla InventoryMenu (slot 41).
+    let van_car: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, 41u16)
+    if !marrow.stack_handle_is_empty(van_car) {
+        let vm: u32 = (van_car.aux_val & 0xFFFF_FFFFu64).to_u32()
+        if vm != META_ID_INVALID && van_car.amount > 0i64 && van_car.amount <= 99i64 {
+            if marrow.WorldWrite.set_carried(player_id, marrow.stack_handle_empty()) {
+                let cs: AccessoryStack = stack_of(van_car.key.bits, van_car.amount.to_u32(), 64u16)
+                cs.meta_id = vm
+                sess.carried = enrich_stack_tags(cs)
+            }
+        }
+    }
+
+    let opened: bool = marrow.WorldWrite.open_screen(player_id, ACCESSORIES_SCREEN_ID, p_dim, 0i32, 0i32, 0i32)
+    if !opened {
+        if !stack_is_empty(sess.carried) {
+            let back: [AccessoryStack; 1] = [sess.carried]
+            give_or_drop_stacks(mut st.catalog, player_id, back)
+        }
+        return false
+    }
+
+    send_s2c(player_id, .SyncOverrides { content: content_options_clone(st.config.content) })
+    send_s2c(player_id, .SyncHolder {
+        entity_id: if is_self { player_id } else { (eff_bits & 0xFFFF_FFFFu64).to_u32() }
+        is_self: is_self
+        holder: entity_holder_clone(st.server_holders.holders[hi])
+    })
+    if is_self {
+        send_s2c(player_id, .SyncOptions { options: player_options_clone(st.server_holders.holders[hi].options) })
+    }
+    send_session_sync(sess, true)
+    st.sessions.push(move sess)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Server hooks
+// ---------------------------------------------------------------------------
+
+/// Syncs a joining player's holder, options, and server `ContentOptions` overrides.
+pub fn on_player_join() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 { return }
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if !sl[0u64].catalog.loaded {
+        st_refresh_catalog(mut sl[0u64])
+    }
+    let u: Uuid128 = player_uuid_of(mut sl[0u64], ev.player_id)
+    let evicted: Vec<AccessoryStack> = []
+    let .Some(hi) = ensure_holder_synced(mut sl[0u64], u, prim.id_hash_full("minecraft:player"), mut evicted) else { return }
+    if !evicted.is_empty() {
+        give_or_drop_stacks(mut sl[0u64].catalog, ev.player_id, evicted.view_of())
+    }
+    let dim: i32 = marrow.WorldRead.player_dim(ev.player_id)
+    let pos: marrow.Vec3d = marrow.WorldRead.player_pos(ev.player_id)
+    sl[0u64].server_holders.holders[hi].last_dim = dim
+    sl[0u64].server_holders.holders[hi].has_last_dim = true
+    send_s2c(ev.player_id, .SyncOverrides { content: content_options_clone(sl[0u64].config.content) })
+    send_holder_to_tracking_and_self(ev.player_id, ev.player_id, dim, pos, sl[0u64].server_holders.holders[hi], true)
+    send_s2c(ev.player_id, .SyncOptions { options: player_options_clone(sl[0u64].server_holders.holders[hi].options) })
+}
+
+/// Refunds any open session's carried/crafting stacks and saves on player disconnect.
+pub fn on_player_leave() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 { return }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    close_player_session(mut sl[0u64], ev.player_id, false)
+    rate_limiter_remove(mut sl[0u64].rate_limiter, ev.player_id)
+    forget_online_uuid(mut sl[0u64], ev.player_id)
+    flush_dirty_saves(mut sl[0u64], marrow.Core.tick())
+}
+
+/// Server tick: hydrates item catalog, applies `accessories:mob_effects`, detects
+/// dimension changes and death/respawn transitions (until `HOOK_LIVING_DEATH`, `GAP-ACC-06`),
+/// and diffs `onEquip`/`onUnequip` changes.
+pub fn on_server_tick() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let tick: u64 = marrow.Core.tick()
+    if !sl[0u64].catalog.loaded {
+        st_refresh_catalog(mut sl[0u64])
+    } else if tick >= sl[0u64].last_tag_refresh_tick + 200u64 {
+        st_refresh_used_slots(mut sl[0u64])
+        sl[0u64].last_tag_refresh_tick = tick
+    }
+
+    let pids: [u32; 128] = [0u32; 128]
+    let pn: u32 = marrow.WorldRead.player_list(mut pids)
+    let lim: u64 = if pn.to_u64() < 128u64 { pn.to_u64() } else { 128u64 }
+    let due_effs: [CompMobEffectEntry; 16] = [CompMobEffectEntry {
+        effect_hash: 0u64, duration_ticks: 0i32, apply_delay_ticks: 20u32,
+        amplifier: 0u8, show_particles: false, show_icon: true,
+    }; 16]
+
+    for i in 0u64..lim {
+        let pid: u32 = pids[i]
+        if pid == 0u32 { continue }
+        let u: Uuid128 = player_uuid_of(mut sl[0u64], pid)
+        let .Some(hi) = holder_store_find(sl[0u64].server_holders, u) else { continue }
+        if sl[0u64].server_holders.holders[hi].load_failed { continue }
+
+        let dim: i32 = marrow.WorldRead.player_dim(pid)
+        let pos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+        let is_dead: bool = match marrow.WorldRead.player_vitals(pid) {
+            .Some(v) => (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32,
+            .None => false,
+        }
+        let was_dead: bool = sl[0u64].server_holders.holders[hi].was_dead
+        if is_dead && !was_dead {
+            sl[0u64].server_holders.holders[hi].was_dead = true
+            close_player_session(mut sl[0u64], pid, true)
+            // Note: vanilla `GameRules.KEEP_INVENTORY` cannot be queried until `GAP-ACC-06`;
+            // honors `config.content.keep_accessory_inventory` + per-slot `DropRule` + `Curse of Vanishing`.
+            let dr: DeathDropResult = st_resolve_death(mut sl[0u64], hi)
+            spawn_drops(dim, pos, dr.dropped.view_of())
+            send_holder_to_tracking_and_self(pid, pid, dim, pos, sl[0u64].server_holders.holders[hi], true)
+            marrow.Save.mark_dirty()
+            continue
+        }
+        if !is_dead && was_dead {
+            sl[0u64].server_holders.holders[hi].was_dead = false
+            send_holder_to_tracking_and_self(pid, pid, dim, pos, sl[0u64].server_holders.holders[hi], true)
+        }
+        if sl[0u64].server_holders.holders[hi].has_last_dim
+            && sl[0u64].server_holders.holders[hi].last_dim != dim
+        {
+            sl[0u64].server_holders.holders[hi].last_dim = dim
+            close_player_session(mut sl[0u64], pid, true)
+            send_holder_to_tracking_and_self(pid, pid, dim, pos, sl[0u64].server_holders.holders[hi], true)
+        } else {
+            sl[0u64].server_holders.holders[hi].last_dim = dim
+            sl[0u64].server_holders.holders[hi].has_last_dim = true
+        }
+
+        if !is_dead {
+            let en: u64 = holder_collect_due_effects(sl[0u64].server_holders.holders[hi], sl[0u64].comps, tick, mut due_effs)
+            for ei in 0u64..en {
+                let eff: CompMobEffectEntry = due_effs[ei]
+                let dur: i32 = if eff.duration_ticks <= 0i32 { 220i32 } else { eff.duration_ticks }
+                let _ = marrow.WorldWrite.player_effect(pid.to_u64(), eff.effect_hash, dur, eff.amplifier, false, eff.show_particles)
+            }
+        }
+    }
+}
+
+/// Handles right-click quick-equip when `HOOK_ITEM_ACTION` fires (Marrow items now; vanilla items once `GAP-ACC-05` lands).
+pub fn on_item_action() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 { return }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let pid: u32 = ev.player_id
+    let (is_creative, is_spec, is_sneak) = match marrow.WorldRead.player_vitals(pid) {
+        .Some(v) => (
+            v.game_mode == marrow.GAME_MODE_CREATIVE,
+            v.game_mode == marrow.GAME_MODE_SPECTATOR,
+            (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32 || (ev.flags & 1u32) != 0u32,
+        ),
+        .None => (false, false, (ev.flags & 1u32) != 0u32),
+    }
+    if is_spec { return }
+    let hand_slot: u16 = if ev.hand == 1u8 {
+        INV_SLOT_OFFHAND
+    } else {
+        let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
+        if sel > 8u32 { return } else { sel.to_u16() }
+    }
+    let u: Uuid128 = player_uuid_of(mut sl[0u64], pid)
+    let evicted: Vec<AccessoryStack> = []
+    let .Some(hi) = ensure_holder_synced(mut sl[0u64], u, prim.id_hash_full("minecraft:player"), mut evicted) else { return }
+    if !evicted.is_empty() {
+        give_or_drop_stacks(mut sl[0u64].catalog, pid, evicted.view_of())
+    }
+    let before: Vec<AccessoryStack> = snapshot_player_inv(mut sl[0u64].catalog, pid)
+    let after: Vec<AccessoryStack> = Vec.with_capacity<AccessoryStack>(PLAYER_INV_SLOTS)
+    for i in 0u64..PLAYER_INV_SLOTS { after.push(before[i]) }
+    let ctx: EngineCtx = engine_ctx_self(is_creative, false)
+    let probe: [AccessoryStack; 1] = [after[hand_slot.to_u64()]]
+    collect_live_tag_hits(sl[0u64].registry, probe, mut ctx.live_tag_hits)
+    let ec: PlayerEquipControl = sl[0u64].server_holders.holders[hi].options.equip_control
+    let prev_holder: EntityHolder = entity_holder_clone(sl[0u64].server_holders.holders[hi])
+    let out: ClickOutcome = st_quick_equip(mut sl[0u64], hi, mut after.view_of_mut(), hand_slot, is_sneak, is_spec, ctx, ec)
+    if !out.changed { return }
+    if !commit_player_inv(pid, before.view_of(), after.view_of()) {
+        sl[0u64].server_holders.holders[hi] = move prev_holder
+        return
+    }
+    marrow.Core.cancel_event()
+    let dim: i32 = marrow.WorldRead.player_dim(pid)
+    let pos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+    spawn_drops(dim, pos, out.drops.view_of())
+    if out.play_equip_sound {
+        marrow.WorldWrite.play_sound(out.equipped_sound_hash, 0u64, dim, pos, 1.0f32, 1.0f32, wire.SOUND_SRC_PLAYERS)
+    }
+    send_holder_to_tracking_and_self(pid, pid, dim, pos, sl[0u64].server_holders.holders[hi], true)
+    marrow.Save.mark_dirty()
+}
+
+/// Drains and validates all inbound server-authoritative `accessories:c2s` packets.
+pub fn on_net_c2s() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let ch: u64 = chan_c2s()
+    let tick: u64 = marrow.Core.tick()
+    let processed: u32 = 0u32
+    while processed < 128u32 {
+        let .Some((sender_id, plen)) = marrow.Net.recv(ch, mut sl[0u64].c2s_buf.view_of_mut()) else {
+            break
+        }
+        processed += 1u32
+        if sender_id == 0u32 || plen.to_u64() > MAX_C2S_BYTES { continue }
+        if !rate_limiter_allow(mut sl[0u64].rate_limiter, sender_id, tick) { continue }
+        let .Some(pkt) = decode_c2s(sl[0u64].c2s_buf.view_of()[0u64..plen.to_u64()]) else {
+            marrow.Core.log(.Warn, "[Accessories] Rejected malformed C2S packet from player $sender_id ($plen B).")
+            continue
+        }
+        handle_c2s_packet(mut sl[0u64], sender_id, move pkt)
+    }
+}
+
+priv fn handle_c2s_packet(
+    mut st: LiveState,
+    pid: u32,
+    move pkt: C2sPacket,
+) needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let (is_creative, is_dead, is_spec) = match marrow.WorldRead.player_vitals(pid) {
+        .Some(v) => (
+            v.game_mode == marrow.GAME_MODE_CREATIVE,
+            (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32,
+            v.game_mode == marrow.GAME_MODE_SPECTATOR,
+        ),
+        .None => (false, false, false),
+    }
+    match move pkt {
+        .ScreenOpen { target_entity_bits, target_look_entity } => {
+            if is_dead || is_spec { return }
+            let _ = open_player_session(mut st, pid, target_entity_bits, target_look_entity, false)
+        },
+        .ScreenClose { screen_rev } => {
+            if find_session(st, pid) is .Some(si) {
+                if st.sessions[si].screen_rev == screen_rev || screen_rev == 0u32 {
+                    close_player_session(mut st, pid, true)
+                }
+            }
+        },
+        .RequestSync => {
+            let u: Uuid128 = player_uuid_of(mut st, pid)
+            let evicted: Vec<AccessoryStack> = []
+            let .Some(hi) = ensure_holder_synced(mut st, u, prim.id_hash_full("minecraft:player"), mut evicted) else { return }
+            if !evicted.is_empty() { give_or_drop_stacks(mut st.catalog, pid, evicted.view_of()) }
+            send_s2c(pid, .SyncOverrides { content: content_options_clone(st.config.content) })
+            send_s2c(pid, .SyncHolder { entity_id: pid, is_self: true, holder: entity_holder_clone(st.server_holders.holders[hi]) })
+            send_s2c(pid, .SyncOptions { options: player_options_clone(st.server_holders.holders[hi].options) })
+        },
+        .SyncOptions { options } => {
+            let u: Uuid128 = player_uuid_of(mut st, pid)
+            let evicted: Vec<AccessoryStack> = []
+            let .Some(hi) = ensure_holder_synced(mut st, u, prim.id_hash_full("minecraft:player"), mut evicted) else { return }
+            let clean: PlayerOptions = move options
+            player_options_sanitize(mut clean)
+            st.server_holders.holders[hi].options = player_options_clone(clean)
+            st.server_holders.holders[hi].dirty = true
+            send_s2c(pid, .SyncOptions { options: move clean })
+            marrow.Save.mark_dirty()
+        },
+        .NukeAccessories => {
+            if !is_creative || is_dead {
+                marrow.Core.log(.Warn, "[Accessories] Rejected NukeAccessories from non-creative player $pid.")
+                return
+            }
+            let u: Uuid128 = player_uuid_of(mut st, pid)
+            let .Some(hi) = holder_store_find(st.server_holders, u) else { return }
+            let _ = holder_reset(mut st.server_holders.holders[hi], false)
+            let dim: i32 = marrow.WorldRead.player_dim(pid)
+            let pos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+            send_holder_to_tracking_and_self(pid, pid, dim, pos, st.server_holders.holders[hi], true)
+            marrow.Save.mark_dirty()
+        },
+        .CosmeticToggle { screen_rev, slot_hash, index } => {
+            if is_dead || is_spec { return }
+            let .Some(si) = find_session(st, pid) else { return }
+            if st.sessions[si].screen_rev != screen_rev { return }
+            if !session_target_valid(st.sessions[si], pid) {
+                close_player_session(mut st, pid, true)
+                return
+            }
+            let tu: Uuid128 = st.sessions[si].target_uuid
+            let is_self: bool = st.sessions[si].player_uuid == tu
+            let teid: u32 = if is_self { pid } else { (st.sessions[si].target_entity_bits & 0xFFFF_FFFFu64).to_u32() }
+            let .Some(hi) = holder_store_find(st.server_holders, tu) else { return }
+            let .Some(ci) = holder_find_container(st.server_holders.holders[hi], slot_hash) else { return }
+            let idx: u64 = index.to_u64()
+            if idx >= st.server_holders.holders[hi].containers[ci].render_visible.len() { return }
+            let next_v: bool = !st.server_holders.holders[hi].containers[ci].render_visible[idx]
+            st.server_holders.holders[hi].containers[ci].render_visible[idx] = next_v
+            st.server_holders.holders[hi].rev += 1u64
+            st.server_holders.holders[hi].dirty = true
+            let dim: i32 = marrow.WorldRead.player_dim(pid)
+            let pos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+            send_holder_to_tracking_and_self(pid, teid, dim, pos, st.server_holders.holders[hi], is_self)
+            marrow.Save.mark_dirty()
+        },
+        .SlotClick { screen_rev, target, kind } => {
+            if is_dead || is_spec { return }
+            let .Some(si) = find_session(st, pid) else { return }
+            if st.sessions[si].screen_rev != screen_rev { return }
+            if !session_target_valid(st.sessions[si], pid) {
+                close_player_session(mut st, pid, true)
+                return
+            }
+            let tu: Uuid128 = st.sessions[si].target_uuid
+            let pu: Uuid128 = st.sessions[si].player_uuid
+            let is_self: bool = pu == tu
+            let teid: u32 = if is_self { pid } else { (st.sessions[si].target_entity_bits & 0xFFFF_FFFFu64).to_u32() }
+            let prefer_cos: bool = match holder_store_find(st.server_holders, pu) {
+                .Some(phi) => st.server_holders.holders[phi].options.show_cosmetic_slots,
+                .None => false,
+            }
+            let .Some(hi) = holder_store_find(st.server_holders, tu) else { return }
+            if st.server_holders.holders[hi].load_failed { return }
+
+            let before: Vec<AccessoryStack> = snapshot_player_inv(mut st.catalog, pid)
+            let after: Vec<AccessoryStack> = Vec.with_capacity<AccessoryStack>(PLAYER_INV_SLOTS)
+            for i in 0u64..PLAYER_INV_SLOTS { after.push(before[i]) }
+
+            let ctx: EngineCtx = EngineCtx {
+                is_creative: is_creative
+                is_self: is_self
+                can_modify: true
+                prefer_cosmetic: prefer_cos
+                live_tag_hits: []
+            }
+            // Pre-evaluate live `Data.tag_has` for carried + touched player slot.
+            let probes: Vec<AccessoryStack> = []
+            if !stack_is_empty(st.sessions[si].carried) { probes.push(st.sessions[si].carried) }
+            if target is .PlayerInv { slot } {
+                if slot.to_u64() < PLAYER_INV_SLOTS { probes.push(after[slot.to_u64()]) }
+            }
+            if kind is .HotbarSwap { bar_slot } {
+                if bar_slot <= 8u8 { probes.push(after[bar_slot.to_u64()]) }
+            }
+            collect_live_tag_hits(st.registry, probes.view_of(), mut ctx.live_tag_hits)
+
+            let prev_holder: EntityHolder = entity_holder_clone(st.server_holders.holders[hi])
+            let prev_car: AccessoryStack = st.sessions[si].carried
+            let prev_craft: [AccessoryStack; 4] = st.sessions[si].craft
+
+            let out: ClickOutcome = apply_menu_click(
+                mut st.sessions[si],
+                mut after.view_of_mut(),
+                mut st.server_holders.holders[hi],
+                st.registry,
+                st.config.content,
+                st.validators,
+                st.comps,
+                ctx,
+                target,
+                kind,
+            )
+            if !out.changed { return }
+            if out.inv_changed && !commit_player_inv(pid, before.view_of(), after.view_of()) {
+                st.server_holders.holders[hi] = move prev_holder
+                st.sessions[si].carried = prev_car
+                st.sessions[si].craft = prev_craft
+                return
+            }
+            let dim: i32 = marrow.WorldRead.player_dim(pid)
+            let pos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+            spawn_drops(dim, pos, out.drops.view_of())
+            if out.play_equip_sound {
+                marrow.WorldWrite.play_sound(out.equipped_sound_hash, 0u64, dim, pos, 1.0f32, 1.0f32, wire.SOUND_SRC_PLAYERS)
+            }
+            if out.holder_changed {
+                send_holder_to_tracking_and_self(pid, teid, dim, pos, st.server_holders.holders[hi], is_self)
+                marrow.Save.mark_dirty()
+            }
+            send_session_sync(st.sessions[si], true)
+        },
+        .QuickCraft { screen_rev, drag_mode, targets } => {
+            if is_dead || is_spec { return }
+            let .Some(si) = find_session(st, pid) else { return }
+            if st.sessions[si].screen_rev != screen_rev { return }
+            let before: Vec<AccessoryStack> = snapshot_player_inv(mut st.catalog, pid)
+            let after: Vec<AccessoryStack> = Vec.with_capacity<AccessoryStack>(PLAYER_INV_SLOTS)
+            for i in 0u64..PLAYER_INV_SLOTS { after.push(before[i]) }
+            let prev_car: AccessoryStack = st.sessions[si].carried
+            let prev_craft: [AccessoryStack; 4] = st.sessions[si].craft
+            let out: ClickOutcome = apply_quick_craft(mut st.sessions[si], mut after.view_of_mut(), drag_mode, targets.view_of(), is_creative)
+            if !out.changed { return }
+            if out.inv_changed && !commit_player_inv(pid, before.view_of(), after.view_of()) {
+                st.sessions[si].carried = prev_car
+                st.sessions[si].craft = prev_craft
+                return
+            }
+            send_session_sync(st.sessions[si], true)
+        },
+    }
+}
+
+priv fn session_target_valid(sess: MenuSession, pid: u32) -> bool needs { marrow.WorldRead } {
+    if sess.player_uuid == sess.target_uuid || sess.target_entity_bits == 0u64 {
+        return true
+    }
+    let eid: ai.EntityId = ai.EntityId { bits: sess.target_entity_bits }
+    let .Some(einfo) = marrow.WorldRead.entity_get(eid) else { return false }
+    if (einfo.flags & marrow.ENTITY_FLAG_DEAD) != 0u32 { return false }
+    if einfo.dim != marrow.WorldRead.player_dim(pid) { return false }
+    if sess.admin_override { return true }
+    let pp: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+    let dx: f64 = einfo.pos.x - pp.x
+    let dy: f64 = einfo.pos.y - pp.y
+    let dz: f64 = einfo.pos.z - pp.z
+    dx * dx + dy * dy + dz * dz <= (DEFAULT_ENTITY_REACH + 1.5f64) * (DEFAULT_ENTITY_REACH + 1.5f64)
+}
+
+/// Handles server-side `/accessories ...` commands, enforcing `CommandEvent.perm_level >= 2`.
+pub fn on_command_exec() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let ev: marrow.CommandEvent = marrow.current_command_event()
+    let cmd: ServerCmd = parse_server_command(ev.text)
+    if cmd is .Ignore { return }
+    marrow.Core.cancel_event()
+    let perm: u32 = ev.perm_level.to_u32()
+    if perm < CMD_PERM_GAMEMASTER {
+        send_feedback(ev.sender_id, true, "Permission denied (requires level 2, got ${ev.perm_level}).")
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    exec_server_command(mut sl[0u64], ev.sender_id, perm, move cmd)
+}
+
+priv fn resolve_cmd_player(target: str, sender_id: u32) -> Option<u32> needs { marrow.WorldRead } {
+    if target.is_empty() || target == "@s" || target == "@p" {
+        return if sender_id != 0u32 { .Some(sender_id) } else {
+            let pids: [u32; 16] = [0u32; 16]
+            let n: u32 = marrow.WorldRead.player_list(mut pids)
+            if n > 0u32 { .Some(pids[0u64]) } else { .None }
+        }
+    }
+    let pids: [u32; 128] = [0u32; 128]
+    let n: u32 = marrow.WorldRead.player_list(mut pids)
+    let lim: u64 = if n.to_u64() < 128u64 { n.to_u64() } else { 128u64 }
+    for i in 0u64..lim {
+        let nm: str = marrow.WorldRead.player_name(pids[i])
+        if eq_ascii_ci(nm, target) { return .Some(pids[i]) }
+    }
+    .None
+}
+
+priv fn broadcast_overrides(st: LiveState) needs { marrow.WorldRead, marrow.Net } {
+    let pids: [u32; 128] = [0u32; 128]
+    let n: u32 = marrow.WorldRead.player_list(mut pids)
+    let lim: u64 = if n.to_u64() < 128u64 { n.to_u64() } else { 128u64 }
+    for i in 0u64..lim {
+        send_s2c(pids[i], .SyncOverrides { content: content_options_clone(st.config.content) })
+    }
+}
+
+priv fn exec_server_command(
+    mut st: LiveState,
+    sender_id: u32,
+    perm_level: u32,
+    move cmd: ServerCmd,
+) needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    match move cmd {
+        .Ignore => {},
+        .Usage { message } => send_feedback(sender_id, true, message),
+        .BlockedOnCore { subcommand, gap_id } => {
+            send_feedback(sender_id, true, "/accessories $subcommand is blocked on Marrow core ($gap_id).")
+        },
+        .Edit { target } => {
+            let .Some(tpid) = resolve_cmd_player(target, sender_id) else {
+                send_feedback(sender_id, true, "Target player not found.")
+                return
+            }
+            let viewer: u32 = if sender_id != 0u32 { sender_id } else { tpid }
+            let tbits: u64 = if tpid == viewer { 0u64 } else { tpid.to_u64() }
+            if open_player_session(mut st, viewer, tbits, false, perm_level >= CMD_PERM_ADMIN) {
+                send_feedback(sender_id, false, "Opened Accessories screen.")
+            } else {
+                send_feedback(sender_id, true, "Unable to open Accessories screen for target.")
+            }
+        },
+        .Feature { enable, feature } => {
+            let fname: str = match feature {
+                .Banner => {
+                    st.config.content.allow_banner_equip = enable
+                    "banner"
+                },
+                .Glider => {
+                    st.config.content.allow_glider_equip = enable
+                    "glider"
+                },
+                .Totem => {
+                    st.config.content.allow_totem_equip = enable
+                    "totem"
+                },
+            }
+            st.effective_content = content_options_clone(st.config.content)
+            config_save(st.config)
+            broadcast_overrides(st)
+            let state_s: str = if enable { "enabled" } else { "disabled" }
+            send_feedback(sender_id, false, "Feature '$fname' $state_s.")
+        },
+        .Dump { kind } => {
+            match kind {
+                .Slots => {
+                    for i in 0u64..st.registry.slots.len() {
+                        marrow.Core.log(.Info, "[Accessories][slot] ${st.registry.slots[i].name} amount=${st.registry.slots[i].amount} order=${st.registry.slots[i].order} drop=${drop_rule_name(st.registry.slots[i].drop_rule)}")
+                    }
+                    send_feedback(sender_id, false, "Dumped ${st.registry.slots.len()} slots to log.")
+                },
+                .Groups => {
+                    for i in 0u64..st.registry.groups.len() {
+                        marrow.Core.log(.Info, "[Accessories][group] ${st.registry.groups[i].name} order=${st.registry.groups[i].order} slots=${join_csv(st.registry.groups[i].slots.view_of())}")
+                    }
+                    send_feedback(sender_id, false, "Dumped ${st.registry.groups.len()} groups to log.")
+                },
+                .EntityBindings => {
+                    for i in 0u64..st.registry.bindings.len() {
+                        let pfx: str = if st.registry.bindings[i].is_tag { "#" } else { "" }
+                        marrow.Core.log(.Info, "[Accessories][binding] $pfx${st.registry.bindings[i].target} -> ${join_csv(st.registry.bindings[i].slot_names.view_of())}")
+                    }
+                    send_feedback(sender_id, false, "Dumped ${st.registry.bindings.len()} entity bindings to log.")
+                },
+            }
+        },
+        .SlotGet { target, slot, scale } => {
+            let .Some(tpid) = resolve_cmd_player(target, sender_id) else {
+                send_feedback(sender_id, true, "Target not found.")
+                return
+            }
+            let .Some(ri) = registry_find_slot_by_name(st.registry, slot) else {
+                send_feedback(sender_id, true, "Invalid slot type: $slot")
+                return
+            }
+            let u: Uuid128 = player_uuid_of(mut st, tpid)
+            let ev: Vec<AccessoryStack> = []
+            let .Some(hi) = ensure_holder_synced(mut st, u, prim.id_hash_full("minecraft:player"), mut ev) else { return }
+            let .Some(ci) = holder_find_container(st.server_holders.holders[hi], st.registry.slots[ri].name_hash) else {
+                send_feedback(sender_id, true, "Container '$slot' missing on target.")
+                return
+            }
+            let sz: u64 = st.server_holders.holders[hi].containers[ci].items.len()
+            let scaled: f64 = sz.to_f64() * scale
+            send_feedback(sender_id, false, "Slot '$slot' size = $sz (scaled $scaled).")
+        },
+        .SlotModClear { target, slot } => {
+            let .Some(tpid) = resolve_cmd_player(target, sender_id) else {
+                send_feedback(sender_id, true, "Target not found.")
+                return
+            }
+            let u: Uuid128 = player_uuid_of(mut st, tpid)
+            let ev: Vec<AccessoryStack> = []
+            let .Some(hi) = ensure_holder_synced(mut st, u, prim.id_hash_full("minecraft:player"), mut ev) else { return }
+            if slot.is_empty() {
+                holder_clear_all_modifiers(mut st.server_holders.holders[hi], mut ev)
+                send_feedback(sender_id, false, "Cleared all slot modifiers.")
+            } else {
+                let .Some(ri) = registry_find_slot_by_name(st.registry, slot) else {
+                    send_feedback(sender_id, true, "Invalid slot type: $slot")
+                    return
+                }
+                let .Some(ci) = holder_find_container(st.server_holders.holders[hi], st.registry.slots[ri].name_hash) else {
+                    send_feedback(sender_id, true, "Container '$slot' missing.")
+                    return
+                }
+                container_clear_modifiers(mut st.server_holders.holders[hi].containers[ci], mut ev)
+                st.server_holders.holders[hi].rev += 1u64
+                st.server_holders.holders[hi].dirty = true
+                send_feedback(sender_id, false, "Cleared modifiers for slot '$slot'.")
+            }
+            if !ev.is_empty() { give_or_drop_stacks(mut st.catalog, tpid, ev.view_of()) }
+            send_holder_to_tracking_and_self(tpid, tpid, marrow.WorldRead.player_dim(tpid), marrow.WorldRead.player_pos(tpid), st.server_holders.holders[hi], true)
+            marrow.Save.mark_dirty()
+        },
+        .SlotModAdd { target, slot, id, amount, op, persistent } => {
+            let .Some(tpid) = resolve_cmd_player(target, sender_id) else {
+                send_feedback(sender_id, true, "Target not found.")
+                return
+            }
+            let .Some(ri) = registry_find_slot_by_name(st.registry, slot) else {
+                send_feedback(sender_id, true, "Invalid slot type: $slot")
+                return
+            }
+            let u: Uuid128 = player_uuid_of(mut st, tpid)
+            let ev: Vec<AccessoryStack> = []
+            let .Some(hi) = ensure_holder_synced(mut st, u, prim.id_hash_full("minecraft:player"), mut ev) else { return }
+            let .Some(ci) = holder_find_container(st.server_holders.holders[hi], st.registry.slots[ri].name_hash) else {
+                send_feedback(sender_id, true, "Container '$slot' missing.")
+                return
+            }
+            if !container_add_modifier(mut st.server_holders.holders[hi].containers[ci], id, amount, op, persistent, mut ev) {
+                send_feedback(sender_id, true, "Failed to add modifier '$id' (invalid or limit reached).")
+                return
+            }
+            st.server_holders.holders[hi].rev += 1u64
+            st.server_holders.holders[hi].dirty = true
+            let nsz: u64 = st.server_holders.holders[hi].containers[ci].items.len()
+            if !ev.is_empty() { give_or_drop_stacks(mut st.catalog, tpid, ev.view_of()) }
+            send_holder_to_tracking_and_self(tpid, tpid, marrow.WorldRead.player_dim(tpid), marrow.WorldRead.player_pos(tpid), st.server_holders.holders[hi], true)
+            marrow.Save.mark_dirty()
+            send_feedback(sender_id, false, "Added modifier '$id' to '$slot' (size=$nsz).")
+        },
+        .SlotModRemove { target, slot, id } => {
+            let .Some(tpid) = resolve_cmd_player(target, sender_id) else {
+                send_feedback(sender_id, true, "Target not found.")
+                return
+            }
+            let .Some(ri) = registry_find_slot_by_name(st.registry, slot) else {
+                send_feedback(sender_id, true, "Invalid slot type: $slot")
+                return
+            }
+            let u: Uuid128 = player_uuid_of(mut st, tpid)
+            let ev: Vec<AccessoryStack> = []
+            let .Some(hi) = ensure_holder_synced(mut st, u, prim.id_hash_full("minecraft:player"), mut ev) else { return }
+            let .Some(ci) = holder_find_container(st.server_holders.holders[hi], st.registry.slots[ri].name_hash) else {
+                send_feedback(sender_id, true, "Container '$slot' missing.")
+                return
+            }
+            let ok: bool = container_remove_modifier(mut st.server_holders.holders[hi].containers[ci], prim.id_hash_full(id), mut ev)
+            if !ok {
+                send_feedback(sender_id, true, "Modifier '$id' not found on '$slot'.")
+                return
+            }
+            st.server_holders.holders[hi].rev += 1u64
+            st.server_holders.holders[hi].dirty = true
+            let nsz: u64 = st.server_holders.holders[hi].containers[ci].items.len()
+            if !ev.is_empty() { give_or_drop_stacks(mut st.catalog, tpid, ev.view_of()) }
+            send_holder_to_tracking_and_self(tpid, tpid, marrow.WorldRead.player_dim(tpid), marrow.WorldRead.player_pos(tpid), st.server_holders.holders[hi], true)
+            marrow.Save.mark_dirty()
+            send_feedback(sender_id, false, "Removed modifier '$id' from '$slot' (size=$nsz).")
+        },
+        .SlotModGet { target, slot, id, scale } => {
+            let .Some(tpid) = resolve_cmd_player(target, sender_id) else {
+                send_feedback(sender_id, true, "Target not found.")
+                return
+            }
+            let .Some(ri) = registry_find_slot_by_name(st.registry, slot) else {
+                send_feedback(sender_id, true, "Invalid slot type: $slot")
+                return
+            }
+            let u: Uuid128 = player_uuid_of(mut st, tpid)
+            let .Some(hi) = holder_store_find(st.server_holders, u) else {
+                send_feedback(sender_id, true, "Target has no accessories.")
+                return
+            }
+            let .Some(ci) = holder_find_container(st.server_holders.holders[hi], st.registry.slots[ri].name_hash) else {
+                send_feedback(sender_id, true, "Container '$slot' missing.")
+                return
+            }
+            let .Some(amt) = container_get_modifier(st.server_holders.holders[hi].containers[ci], prim.id_hash_full(id)) else {
+                send_feedback(sender_id, true, "No modifier '$id' on '$slot'.")
+                return
+            }
+            send_feedback(sender_id, false, "Modifier '$id' on '$slot' = $amt (scaled ${amt * scale}).")
+        },
+        .ItemReplaceWith { target, path, item_id, count } => {
+            let .Some(tpid) = resolve_cmd_player(target, sender_id) else {
+                send_feedback(sender_id, true, "Target not found.")
+                return
+            }
+            let .Some(sp) = parse_slot_path(path) else {
+                send_feedback(sender_id, true, "Invalid slot path: $path")
+                return
+            }
+            let .Some(ri) = registry_find_slot_by_name(st.registry, sp.slot_name) else {
+                send_feedback(sender_id, true, "Invalid slot type: ${sp.slot_name}")
+                return
+            }
+            let u: Uuid128 = player_uuid_of(mut st, tpid)
+            let ev: Vec<AccessoryStack> = []
+            let .Some(hi) = ensure_holder_synced(mut st, u, prim.id_hash_full("minecraft:player"), mut ev) else { return }
+            let sh: u64 = st.registry.slots[ri].name_hash
+            let .Some(ci) = holder_find_container(st.server_holders.holders[hi], sh) else {
+                send_feedback(sender_id, true, "Container missing on target.")
+                return
+            }
+            let si: u64 = sp.index.to_u64()
+            if si >= st.server_holders.holders[hi].containers[ci].items.len() {
+                send_feedback(sender_id, true, "Slot index out of range: $path")
+                return
+            }
+            let new_st: AccessoryStack = if item_id == "minecraft:air" {
+                stack_empty()
+            } else {
+                let ih: u64 = prim.id_hash_full(item_id)
+                if st.catalog.loaded && item_catalog_id(st.catalog, ih).is_empty() {
+                    send_feedback(sender_id, true, "Unknown item: $item_id")
+                    return
+                }
+                enrich_stack_tags(stack_of(ih, count, 64u16))
+            }
+            if sp.cosmetic || is_cosmetic_armor_slot_hash(sh) {
+                st.server_holders.holders[hi].containers[ci].cosmetics[si] = new_st
+            } else {
+                st.server_holders.holders[hi].containers[ci].items[si] = new_st
+            }
+            st.server_holders.holders[hi].rev += 1u64
+            st.server_holders.holders[hi].dirty = true
+            send_holder_to_tracking_and_self(tpid, tpid, marrow.WorldRead.player_dim(tpid), marrow.WorldRead.player_pos(tpid), st.server_holders.holders[hi], true)
+            marrow.Save.mark_dirty()
+            send_feedback(sender_id, false, "Set $path to ${count}x $item_id.")
+        },
+        .ItemReplaceFromEntity { target, path, src, src_path } => {
+            let .Some(tpid) = resolve_cmd_player(target, sender_id) else {
+                send_feedback(sender_id, true, "Target not found.")
+                return
+            }
+            let .Some(spid) = resolve_cmd_player(src, sender_id) else {
+                send_feedback(sender_id, true, "Source not found.")
+                return
+            }
+            let .Some(dp) = parse_slot_path(path) else {
+                send_feedback(sender_id, true, "Invalid target path: $path")
+                return
+            }
+            let .Some(sp) = parse_slot_path(src_path) else {
+                send_feedback(sender_id, true, "Invalid source path: $src_path")
+                return
+            }
+            let .Some(sri) = registry_find_slot_by_name(st.registry, sp.slot_name) else {
+                send_feedback(sender_id, true, "Invalid source slot.")
+                return
+            }
+            let .Some(dri) = registry_find_slot_by_name(st.registry, dp.slot_name) else {
+                send_feedback(sender_id, true, "Invalid target slot.")
+                return
+            }
+            let su: Uuid128 = player_uuid_of(mut st, spid)
+            let du: Uuid128 = player_uuid_of(mut st, tpid)
+            let ev: Vec<AccessoryStack> = []
+            let .Some(shi) = ensure_holder_synced(mut st, su, prim.id_hash_full("minecraft:player"), mut ev) else { return }
+            let .Some(sci) = holder_find_container(st.server_holders.holders[shi], st.registry.slots[sri].name_hash) else { return }
+            if sp.index.to_u64() >= st.server_holders.holders[shi].containers[sci].items.len() {
+                send_feedback(sender_id, true, "Source index out of range.")
+                return
+            }
+            let copied: AccessoryStack = if sp.cosmetic || is_cosmetic_armor_slot_hash(st.registry.slots[sri].name_hash) {
+                st.server_holders.holders[shi].containers[sci].cosmetics[sp.index.to_u64()]
+            } else {
+                st.server_holders.holders[shi].containers[sci].items[sp.index.to_u64()]
+            }
+            let .Some(dhi) = ensure_holder_synced(mut st, du, prim.id_hash_full("minecraft:player"), mut ev) else { return }
+            let .Some(dci) = holder_find_container(st.server_holders.holders[dhi], st.registry.slots[dri].name_hash) else { return }
+            if dp.index.to_u64() >= st.server_holders.holders[dhi].containers[dci].items.len() {
+                send_feedback(sender_id, true, "Target index out of range.")
+                return
+            }
+            if dp.cosmetic || is_cosmetic_armor_slot_hash(st.registry.slots[dri].name_hash) {
+                st.server_holders.holders[dhi].containers[dci].cosmetics[dp.index.to_u64()] = copied
+            } else {
+                st.server_holders.holders[dhi].containers[dci].items[dp.index.to_u64()] = copied
+            }
+            st.server_holders.holders[dhi].rev += 1u64
+            st.server_holders.holders[dhi].dirty = true
+            send_holder_to_tracking_and_self(tpid, tpid, marrow.WorldRead.player_dim(tpid), marrow.WorldRead.player_pos(tpid), st.server_holders.holders[dhi], true)
+            marrow.Save.mark_dirty()
+            send_feedback(sender_id, false, "Copied $src_path to $path.")
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client hooks
+// ---------------------------------------------------------------------------
+
+priv fn send_c2s(pkt: C2sPacket) needs { marrow.Net } {
+    let bytes: Vec<u8> = encode_c2s(pkt)
+    if bytes.len() <= MAX_C2S_BYTES {
+        let _ = marrow.Net.send_server(chan_c2s(), bytes.view_of())
+    }
+}
+
+priv fn flush_client_outbox(mut st: LiveState) needs { marrow.Net } {
+    for i in 0u64..st.screen.outbox.len() {
+        send_c2s(st.screen.outbox[i])
+    }
+    st.screen.outbox.clear()
+}
+
+/// Handles client-side `/accessories config` (survives `ChatScreen` closing via Pillar 0b `#414`).
+pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.Assets } {
+    let ev: marrow.CommandEvent = marrow.current_command_event()
+    if parse_client_command(ev.text) != .OpenConfig { return }
+    marrow.Core.cancel_event()
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+        st_begin_cfg(mut sl[0u64])
+    } else {
+        sl[0u64].pending_open_config_ticks = 6u8
+    }
+}
+
+/// Drains inbound `accessories:s2c` packets on the client.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let ch: u64 = chan_s2c()
+    let processed: u32 = 0u32
+    while processed < 128u32 {
+        let .Some((_sender, plen)) = marrow.Net.recv(ch, mut sl[0u64].s2c_buf.view_of_mut()) else {
+            break
+        }
+        processed += 1u32
+        if plen.to_u64() > MAX_S2C_BYTES { continue }
+        let .Some(pkt) = decode_s2c(sl[0u64].s2c_buf.view_of()[0u64..plen.to_u64()]) else { continue }
+        apply_s2c_packet(mut sl[0u64], move pkt)
+    }
+}
+
+priv fn apply_s2c_packet(mut st: LiveState, move pkt: S2cPacket) {
+    match move pkt {
+        .SyncHolder { entity_id: _, is_self, holder } => {
+            let u: Uuid128 = holder.uuid
+            if is_self {
+                st.client_self_uuid = u
+                st.client_synced = true
+            }
+            if holder_store_find(st.client_holders, u) is .Some(idx) {
+                st.client_holders.holders[idx] = move holder
+            } else if st.client_holders.holders.len() < MAX_ENTITY_HOLDERS {
+                st.client_holders.holders.push(move holder)
+            }
+        },
+        .SyncSlotDelta { entity_id: _, slot_hash, index, item, cosmetic, visible, rev } => {
+            if holder_store_find(st.client_holders, st.client_self_uuid) is .Some(hi) {
+                if holder_find_container(st.client_holders.holders[hi], slot_hash) is .Some(ci) {
+                    let si: u64 = index.to_u64()
+                    if si < st.client_holders.holders[hi].containers[ci].items.len() {
+                        st.client_holders.holders[hi].containers[ci].items[si] = item
+                        st.client_holders.holders[hi].containers[ci].cosmetics[si] = cosmetic
+                        st.client_holders.holders[hi].containers[ci].render_visible[si] = visible
+                        st.client_holders.holders[hi].rev = rev
+                    }
+                }
+            }
+        },
+        .SyncOptions { options } => {
+            st.client_options = move options
+        },
+        .SyncOverrides { content } => {
+            st.effective_content = move content
+        },
+        .SyncSession { open, screen_rev, target_uuid, target_entity_bits, target_type_hash, is_self, carried, craft, craft_out } => {
+            if open {
+                if !st.screen.open || st.screen.screen_rev != screen_rev {
+                    st.screen.host_seen_open = false
+                    st.screen.open_grace_ticks = 12u8
+                }
+                st.screen.open = true
+                st.screen.screen_rev = screen_rev
+                st.screen.target_uuid = target_uuid
+                st.screen.target_entity_bits = target_entity_bits
+                st.screen.target_type_hash = target_type_hash
+                st.screen.is_self = is_self
+                st.screen.carried = carried
+                st.screen.craft = craft
+                st.screen.craft_out = craft_out
+            } else if st.screen.screen_rev == screen_rev || screen_rev == 0u32 {
+                client_screen_reset(mut st.screen)
+            }
+        },
+        .AccessoryBreak { entity_id: _, slot_hash: _, index: _, item_hash: _ } => {
+            // ItemParticleOption break burst awaits FD-GAP-11.
+        },
+        .InvalidateCache { entity_id: _ } => {
+            st.catalog.tagged_used_slots.clear()
+        },
+        .Feedback { is_error, text } => {
+            st.toast = FeedbackToast { text: move text, is_error: is_error, ticks_left: 80u32 }
+        },
+    }
+}
+
+/// Client tick: decrements toast timer, hydrates catalog, handles deferred config-screen open,
+/// and detects external `MarrowScreen` dismissal (e.g. death/disconnect) to notify the server.
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Net, marrow.Data, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+
+    if sl[0u64].toast.ticks_left > 0u32 {
+        sl[0u64].toast.ticks_left -= 1u32
+    }
+    if !sl[0u64].catalog.loaded {
+        st_refresh_catalog(mut sl[0u64])
+    }
+    if !sl[0u64].client_synced && (marrow.Core.tick() % 20u64) == 5u64 {
+        send_c2s(.RequestSync)
+    }
+    if sl[0u64].pending_open_config_ticks > 0u8 {
+        if !marrow.Ui.gui_screen_open() && marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+            st_begin_cfg(mut sl[0u64])
+            sl[0u64].pending_open_config_ticks = 0u8
+        } else {
+            sl[0u64].pending_open_config_ticks -= 1u8
+        }
+    }
+    // Keep client session synced if the host closed our MarrowScreen.
+    let scr_open: bool = marrow.Ui.gui_screen_open()
+    let scr_id: u32 = marrow.Ui.gui_screen_id()
+    if sl[0u64].screen.open {
+        if scr_open && scr_id == ACCESSORIES_SCREEN_ID.to_u32() {
+            sl[0u64].screen.host_seen_open = true
+            sl[0u64].screen.open_grace_ticks = 0u8
+        } else if !sl[0u64].screen.host_seen_open && sl[0u64].screen.open_grace_ticks > 0u8 {
+            sl[0u64].screen.open_grace_ticks -= 1u8
+        } else {
+            let rev: u32 = sl[0u64].screen.screen_rev
+            client_screen_reset(mut sl[0u64].screen)
+            send_c2s(.ScreenClose { screen_rev: rev })
+        }
+    }
+    if sl[0u64].cfg_screen.open && (!scr_open || scr_id != CONFIG_SCREEN_ID.to_u32()) {
+        sl[0u64].cfg_screen.open = false
+    }
+    poll_client_keys(mut sl[0u64])
+    flush_client_outbox(mut sl[0u64])
+}
+
+/// Client input hook: handles `Escape` (two-step), `E` close, and `H` open/close keybind.
+pub fn on_input() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    poll_client_keys(mut sl[0u64])
+    flush_client_outbox(mut sl[0u64])
+}
+
+priv fn poll_client_keys(mut st: LiveState) needs { marrow.Ui, marrow.Input, marrow.Net } {
+    let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE) || marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
+    let esc_edge: bool = esc_down && !st.prev_esc_down
+    st.prev_esc_down = esc_down
+
+    let h_down: bool = marrow.Input.key_down(KEYBIND_DEFAULT_KEY) || marrow.Input.key_just_pressed(KEYBIND_DEFAULT_KEY)
+    let h_edge: bool = h_down && !st.prev_h_down
+    st.prev_h_down = h_down
+
+    let e_down: bool = marrow.Input.key_down(marrow.KEY_E) || marrow.Input.key_just_pressed(marrow.KEY_E)
+    let e_edge: bool = e_down && !st.prev_e_down
+    st.prev_e_down = e_down
+
+    let scr_open: bool = marrow.Ui.gui_screen_open()
+    let scr_id: u32 = marrow.Ui.gui_screen_id()
+
+    if st.cfg_screen.open && scr_open && scr_id == CONFIG_SCREEN_ID.to_u32() {
+        if esc_edge {
+            // Two-step Escape: first blurs focused text box, second closes without saving.
+            if st.cfg_screen.any_text_focused {
+                marrow.Ui.set_focus(0u64)
+                st.cfg_screen.any_text_focused = false
+            } else {
+                st.cfg_screen.open = false
+                let _ = marrow.Ui.close_local_screen()
+            }
+        }
+        return
+    }
+
+    if st.screen.open && scr_open && scr_id == ACCESSORIES_SCREEN_ID.to_u32() {
+        if esc_edge || h_edge || e_edge {
+            let rev: u32 = st.screen.screen_rev
+            client_screen_reset(mut st.screen)
+            let _ = marrow.Ui.close_local_screen()
+            send_c2s(.ScreenClose { screen_rev: rev })
+        }
+        return
+    }
+
+    // Open from in-game when no screen is open (rebound keybind query awaits GAP-TOP-09).
+    if !scr_open && h_edge {
+        let shift: bool = (marrow.Input.mods_mask() & marrow.MOD_SHIFT) != 0u8
+            || marrow.Input.key_down(marrow.KEY_LEFT_SHIFT)
+            || marrow.Input.key_down(marrow.KEY_RIGHT_SHIFT)
+        let look_other: bool = shift && !st.config.screen.keybind_ignores_other_targets
+        send_c2s(.ScreenOpen { target_entity_bits: 0u64, target_look_entity: look_other })
+    }
+}
+
+/// Intercepts clicks on the injected 8x8 `InventoryScreen` / `CreativeModeInventoryScreen` button
+/// and `Shift+LMB` on the Creative destroy-item slot (`NukeAccessories`).
+pub fn on_screen_mouse() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net } {
+    let .Some(ev) = marrow.Input.screen_mouse_event() else { return }
+    if (ev.flags & marrow.SCREEN_MOUSE_FLAG_CONSUMED) != 0u8 { return }
+    if ev.kind != marrow.SCREEN_MOUSE_PRESS_PRE || ev.button != 0i32 { return }
+    let .Some(info) = marrow.Ui.menu_screen_info() else { return }
+    let .Some(menu) = marrow.Ui.menu_info() else { return }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+
+    if compute_injected_button(sl[0u64].config, menu, info) is .Some(btn) {
+        if injected_button_contains(btn, ev.x, ev.y) {
+            marrow.Core.cancel_event()
+            send_c2s(.ScreenOpen { target_entity_bits: 0u64, target_look_entity: false })
+            return
+        }
+    }
+    // Upstream `CreativeInventoryScreenMixin`: Shift+LMB on destroy-item slot clears accessories.
+    if (info.flags & marrow.MENU_SCREEN_FLAG_CREATIVE) != 0u32
+        && (info.flags & marrow.MENU_SCREEN_FLAG_HOVER_DESTROY_ITEM) != 0u32
+        && (ev.mods & marrow.MOD_SHIFT) != 0u8
+    {
+        send_c2s(.NukeAccessories)
+    }
+}
+
+/// Renders `AccessoriesScreen`, `ConfigScreen`, the vanilla inventory toggle button, or feedback toast.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Data, marrow.WorldRead, marrow.Net, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+
+    let (mx, my) = marrow.Input.mouse_pos()
+    let mbtns: u32 = marrow.Input.mouse_buttons()
+    let scr_open: bool = marrow.Ui.gui_screen_open()
+    let scr_id: u32 = marrow.Ui.gui_screen_id()
+
+    if sl[0u64].cfg_screen.open && scr_open && scr_id == CONFIG_SCREEN_ID.to_u32() {
+        st_render_cfg(mut sl[0u64])
+        if sl[0u64].cfg_screen.want_save {
+            let next_cfg: Config = config_screen_commit(mut sl[0u64].cfg_screen)
+            sl[0u64].config = config_clone(next_cfg)
+            sl[0u64].effective_content = content_options_clone(next_cfg.content)
+            config_save(sl[0u64].config)
+            let nrev: u64 = sl[0u64].registry.revision + 1u64
+            sl[0u64].registry = load_registry_from_assets(sl[0u64].config.modifiers.view_of(), nrev)
+            sl[0u64].labels = labels_load(sl[0u64].registry)
+            sl[0u64].client_options.equip_control = sl[0u64].config.client.equip_control
+            sl[0u64].client_options.show_unused_slots = sl[0u64].config.screen.show_unused_slots
+            if sl[0u64].config.screen.always_show_crafting_grid {
+                sl[0u64].client_options.show_crafting_grid = true
+            }
+            send_c2s(.SyncOptions { options: player_options_clone(sl[0u64].client_options) })
+            sl[0u64].cfg_screen.open = false
+            let _ = marrow.Ui.close_local_screen()
+        } else if sl[0u64].cfg_screen.want_cancel {
+            sl[0u64].cfg_screen.open = false
+            let _ = marrow.Ui.close_local_screen()
+        }
+        draw_feedback_toast(sl[0u64].toast)
+        return
+    }
+
+    if sl[0u64].screen.open && scr_open && scr_id == ACCESSORIES_SCREEN_ID.to_u32() {
+        let tu: Uuid128 = sl[0u64].screen.target_uuid
+        let holder: EntityHolder = match holder_store_find(sl[0u64].client_holders, tu) {
+            .Some(hi) => entity_holder_clone(sl[0u64].client_holders.holders[hi]),
+            .None => {
+                // Singleplayer fallback to empty synced holder while first S2C arrives.
+                let h: EntityHolder = entity_holder_new(tu, sl[0u64].screen.target_type_hash)
+                let ev: Vec<AccessoryStack> = []
+                let bound: Vec<u64> = registry_entity_slot_indices_live(sl[0u64].registry, sl[0u64].screen.target_type_hash)
+                let _ = holder_sync_to_slots(mut h, sl[0u64].registry, bound.view_of(), mut ev)
+                h
+            },
+        }
+        let pinv: Vec<AccessoryStack> = snapshot_player_inv(mut sl[0u64].catalog, marrow.LOCAL_PLAYER_ID)
+        let is_creative: bool = match marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) {
+            .Some(v) => v.game_mode == marrow.GAME_MODE_CREATIVE,
+            .None => false,
+        }
+        let tlabel: str = if sl[0u64].screen.is_self {
+            marrow.WorldRead.player_name(marrow.LOCAL_PLAYER_ID)
+        } else {
+            "Entity"
+        }
+        st_render_screen(mut sl[0u64], holder, pinv.view_of(), is_creative, tlabel, mx, my, mbtns)
+        if sl[0u64].screen.config_dirty {
+            config_save(sl[0u64].config)
+            sl[0u64].screen.config_dirty = false
+        }
+        flush_client_outbox(mut sl[0u64])
+        if sl[0u64].screen.want_open_config {
+            let rev: u32 = sl[0u64].screen.screen_rev
+            client_screen_reset(mut sl[0u64].screen)
+            let _ = marrow.Ui.close_local_screen()
+            send_c2s(.ScreenClose { screen_rev: rev })
+            sl[0u64].pending_open_config_ticks = 6u8
+        } else if sl[0u64].screen.want_close {
+            let rev: u32 = sl[0u64].screen.screen_rev
+            client_screen_reset(mut sl[0u64].screen)
+            let _ = marrow.Ui.close_local_screen()
+            send_c2s(.ScreenClose { screen_rev: rev })
+        }
+        draw_feedback_toast(sl[0u64].toast)
+        return
+    }
+
+    // Vanilla InventoryScreen / CreativeModeInventoryScreen toggle button overlay.
+    if marrow.Ui.menu_screen_info() is .Some(info) {
+        if marrow.Ui.menu_info() is .Some(menu) {
+            if compute_injected_button(sl[0u64].config, menu, info) is .Some(btn) {
+                draw_inventory_toggle_button(btn, sl[0u64].labels, sl[0u64].config.screen.is_dark_mode, mx, my)
+            }
+        }
+    }
+    draw_feedback_toast(sl[0u64].toast)
+}

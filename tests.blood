@@ -1,0 +1,869 @@
+namespace accessories
+
+// Unit, property, codec, security, zero-alloc budget, and 10,000-step
+// randomized conservation tests for Accessories.
+
+@overflow(wrap)
+priv fn xorshift64(mut s: u64) -> u64 {
+    let x: u64 = s
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s = x
+    x
+}
+
+priv fn make_player_holder(reg: SlotRegistry, uuid: Uuid128) -> EntityHolder {
+    let pt: u64 = prim.id_hash_full("minecraft:player")
+    let h: EntityHolder = entity_holder_new(uuid, pt)
+    let empty: [u64; 0] = []
+    let bound: Vec<u64> = registry_entity_slot_indices_pure(reg, pt, empty)
+    let ev: Vec<AccessoryStack> = []
+    let _ = holder_sync_to_slots(mut h, reg, bound.view_of(), mut ev)
+    assert ev.is_empty()
+    h
+}
+
+test "data_loader_default_slots_groups_and_entity_bindings" {
+    let no_mods: [SlotAmountModifier; 0] = []
+    let reg: SlotRegistry = build_default_registry(no_mods, 1u64)
+    // 12 shared slots + 6 built-in accessories_cosmetics:* unique slots = 18.
+    assert reg.slots.len() == 18u64
+    // 7 shared groups + 1 unique accessories_cosmetics group = 8.
+    assert reg.groups.len() == 8u64
+    assert reg.groups[0u64].name == "misc" && reg.groups[0u64].order == 120i32
+    assert reg.groups[1u64].name == "head" && reg.groups[1u64].order == 100i32
+    assert reg.groups[2u64].name == "chest" && reg.groups[2u64].order == 80i32
+    assert reg.groups[3u64].name == "arm" && reg.groups[3u64].order == 60i32
+    assert reg.groups[4u64].name == "leg" && reg.groups[4u64].order == 40i32
+    assert reg.groups[5u64].name == "feet" && reg.groups[5u64].order == 20i32
+    assert reg.groups[6u64].name == "unsorted" && reg.groups[6u64].order == 10i32
+    assert reg.groups[7u64].name == "accessories_cosmetics" && reg.groups[7u64].is_unique
+
+    // Check slot order within arm (wrist 1000, hand 900, ring 800) and chest (necklace 1000, cape 900, back 800).
+    assert reg.groups[3u64].slots[0u64] == "wrist"
+    assert reg.groups[3u64].slots[1u64] == "hand"
+    assert reg.groups[3u64].slots[2u64] == "ring"
+    assert reg.groups[2u64].slots[0u64] == "necklace"
+    assert reg.groups[2u64].slots[1u64] == "cape"
+    assert reg.groups[2u64].slots[2u64] == "back"
+
+    // Exact default amounts: hand=2, ring=2, all others 1.
+    let .Some(ri_ring) = registry_find_slot_by_name(reg, "ring") else {
+        assert false
+        return
+    }
+    let .Some(ri_hand) = registry_find_slot_by_name(reg, "accessories:hand") else {
+        assert false
+        return
+    }
+    let .Some(ri_hat) = registry_find_slot_by_name(reg, "hat") else {
+        assert false
+        return
+    }
+    let .Some(ri_ch) = registry_find_slot_by_name(reg, SLOT_COSMETIC_HEAD) else {
+        assert false
+        return
+    }
+    assert reg.slots[ri_ring].amount == 2u32
+    assert reg.slots[ri_hand].amount == 2u32
+    assert reg.slots[ri_hat].amount == 1u32
+    assert reg.slots[ri_ch].amount == 1u32
+    assert !reg.slots[ri_ch].props.allow_resizing
+    assert !reg.slots[ri_ch].props.allow_equip_from_use
+    assert reg.slots[ri_ch].props.strict_mode == .Partial
+    assert registry_find_slot_by_name(reg, "any").is_none()
+
+    // Entity bindings: player/armor_stand/mannequin = 16 (12 + 4 cosmetic armor),
+    // horse/llama = 2 (animal_body + saddle), wolf = 1 (animal_body), pig = 1 (saddle), zombie = 0.
+    let empty: [u64; 0] = []
+    assert registry_entity_slot_indices_pure(reg, prim.id_hash_full("minecraft:player"), empty).len() == 16u64
+    assert registry_entity_slot_indices_pure(reg, prim.id_hash_full("minecraft:armor_stand"), empty).len() == 16u64
+    assert registry_entity_slot_indices_pure(reg, prim.id_hash_full("minecraft:mannequin"), empty).len() == 16u64
+    assert registry_entity_slot_indices_pure(reg, prim.id_hash_full("minecraft:horse"), empty).len() == 2u64
+    assert registry_entity_slot_indices_pure(reg, prim.id_hash_full("minecraft:llama"), empty).len() == 2u64
+    assert registry_entity_slot_indices_pure(reg, prim.id_hash_full("minecraft:wolf"), empty).len() == 1u64
+    assert registry_entity_slot_indices_pure(reg, prim.id_hash_full("minecraft:pig"), empty).len() == 1u64
+    assert registry_entity_slot_indices_pure(reg, prim.id_hash_full("minecraft:zombie"), empty).len() == 0u64
+}
+
+test "data_loader_merge_ops_strict_mode_and_malformed_json" {
+    let b: SlotRegistryBuilder = registry_builder_new()
+    registry_builder_seed_defaults(mut b)
+    // Add +2 then sub -1 to ring (2 + 2 - 1 = 3), plus config modifier +1 = 4.
+    assert registry_builder_apply_slot_json(mut b, "ring", "{\"amount\":2,\"operation\":\"add\",\"dropRule\":\"KEEP\"}")
+    assert registry_builder_apply_slot_json(mut b, "ring", "{\"amount\":1,\"operation\":\"sub\"}")
+    // `"any"` is accepted without creating a concrete slot.
+    assert registry_builder_apply_slot_json(mut b, "any", "{\"amount\":5}")
+    // Custom unassigned shared slot lands in `unsorted` with default validators [tag, component].
+    assert registry_builder_apply_slot_json(mut b, "pouch", "{\"amount\":1,\"drop_rule\":\"destroy\"}")
+    // Unique slot with StrictMode.Full cannot be bound by datapack entity JSON or have validators changed.
+    let full_props: ExtraSlotProps = ExtraSlotProps {
+        allow_tooltip_info: true
+        allow_resizing: false
+        allow_equip_from_use: false
+        strict_mode: .Full
+    }
+    assert registry_builder_add_unique_slot(mut b, "inmis:backpack", 1u32, "", ["accessories:tag"], full_props, ["minecraft:player"])
+    assert !registry_builder_add_unique_slot(mut b, "inmis:backpack", 1u32, "", [], full_props, [])
+    assert registry_builder_apply_slot_json(mut b, "inmis/backpack", "{\"amount\":9,\"validators\":[\"accessories:all\"]}")
+    assert registry_builder_apply_entity_json(mut b, "evil:bind", "{\"entities\":[\"minecraft:zombie\"],\"slots\":[\"inmis:backpack\"]}")
+    // Malformed JSON rejected cleanly.
+    assert !registry_builder_apply_slot_json(mut b, "bad", "")
+    assert !registry_builder_apply_slot_json(mut b, "bad", "{")
+    assert !registry_builder_apply_slot_json(mut b, "bad", "{\"amount\":1} trailing")
+    assert !registry_builder_apply_slot_json(mut b, "bad", "{\"operation\":\"mul\"}")
+    assert !registry_builder_apply_slot_json(mut b, "bad", "{\"dropRule\":\"BOGUS\"}")
+    assert !registry_builder_apply_slot_json(mut b, "bad", "{\"x\":[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]}")
+    assert !registry_builder_apply_group_json(mut b, "bad", "{\"slots\":[\"UPPER_INVALID\"]}")
+
+    let mods: [SlotAmountModifier; 1] = [SlotAmountModifier { slot_type: "ring", amount: 1i32 }]
+    let reg: SlotRegistry = registry_builder_finish(mut b, mods, 2u64)
+    let ri_ring: u64 = registry_find_slot_by_name(reg, "ring") ?? 999u64
+    assert reg.slots[ri_ring].amount == 4u32
+    assert reg.slots[ri_ring].drop_rule == .Keep
+    let ri_pouch: u64 = registry_find_slot_by_name(reg, "pouch") ?? 999u64
+    assert reg.slots[ri_pouch].drop_rule == .Destroy
+    assert reg.slots[ri_pouch].validators.len() == 2u64
+    assert registry_group_of_slot(reg, reg.slots[ri_pouch].name_hash) == prim.id_hash_full("unsorted")
+    let ri_bp: u64 = registry_find_slot_by_name(reg, "inmis:backpack") ?? 999u64
+    assert reg.slots[ri_bp].amount == 1u32
+    assert reg.slots[ri_bp].validators.len() == 1u64
+    let empty: [u64; 0] = []
+    assert registry_entity_slot_indices_pure(reg, prim.id_hash_full("minecraft:zombie"), empty).is_empty()
+    assert registry_entity_slot_indices_pure(reg, prim.id_hash_full("minecraft:player"), empty).len() == 17u64
+}
+
+test "validators_all_builtin_predicates_and_curses" {
+    let no_mods: [SlotAmountModifier; 0] = []
+    let reg: SlotRegistry = build_default_registry(no_mods, 1u64)
+    let opts: ContentOptions = content_options_default()
+    let vt: ValidatorTable = validator_table_new()
+    let comps: ComponentStore = component_store_new()
+    let pt: u64 = prim.id_hash_full("minecraft:player")
+
+    let ri_hat: u64 = registry_find_slot_by_name(reg, "hat") ?? 0u64
+    let ri_cape: u64 = registry_find_slot_by_name(reg, "cape") ?? 0u64
+    let ri_charm: u64 = registry_find_slot_by_name(reg, "charm") ?? 0u64
+    let ri_ring: u64 = registry_find_slot_by_name(reg, "ring") ?? 0u64
+    let ri_ch: u64 = registry_find_slot_by_name(reg, SLOT_COSMETIC_HEAD) ?? 0u64
+
+    // Banner: allowed by default in hat and cape, not ring.
+    let banner: AccessoryStack = stack_of(prim.id_hash_full("minecraft:red_banner"), 1u32, 16u16)
+    assert validate_slot_insert_pure(reg.slots[ri_hat], banner, pt, opts, vt, comps, false).state == .Valid
+    assert validate_slot_insert_pure(reg.slots[ri_cape], banner, pt, opts, vt, comps, false).state == .Valid
+    assert validate_slot_insert_pure(reg.slots[ri_ring], banner, pt, opts, vt, comps, false).state == .Invalid
+
+    // Elytra: disabled by default, enabled by config or #accessories:valid_glider_equip in cape.
+    let elytra: AccessoryStack = stack_of(prim.id_hash_full("minecraft:elytra"), 1u32, 1u16)
+    assert validate_slot_insert_pure(reg.slots[ri_cape], elytra, pt, opts, vt, comps, false).state == .Invalid
+    opts.allow_glider_equip = true
+    assert validate_slot_insert_pure(reg.slots[ri_cape], elytra, pt, opts, vt, comps, false).state == .Valid
+    opts.allow_glider_equip = false
+    validator_add_tag(mut vt, prim.id_hash_full("accessories:valid_glider_equip"), elytra.item_hash)
+    assert validate_slot_insert_pure(reg.slots[ri_cape], elytra, pt, opts, vt, comps, false).state == .Valid
+
+    // Totem: disabled by default; when enabled, ONLY totem is accepted (not stick!).
+    let totem: AccessoryStack = stack_of(prim.id_hash_full("minecraft:totem_of_undying"), 1u32, 1u16)
+    let stick: AccessoryStack = stack_of(prim.id_hash_full("minecraft:stick"), 1u32, 64u16)
+    assert validate_slot_insert_pure(reg.slots[ri_charm], totem, pt, opts, vt, comps, false).state == .Invalid
+    opts.allow_totem_equip = true
+    assert validate_slot_insert_pure(reg.slots[ri_charm], totem, pt, opts, vt, comps, false).state == .Valid
+    assert validate_slot_insert_pure(reg.slots[ri_charm], stick, pt, opts, vt, comps, false).state == .Invalid
+
+    // Tag + component invalid override (invalid wins over tag!).
+    let gold_ring: u64 = prim.id_hash_full("mymod:gold_ring")
+    validator_add_tag(mut vt, prim.id_hash_full("accessories:ring"), gold_ring)
+    let rs: AccessoryStack = stack_of(gold_ring, 1u32, 16u16)
+    assert validate_slot_insert_pure(reg.slots[ri_ring], rs, pt, opts, vt, comps, false).state == .Valid
+    let c: AccessoryComponents = accessory_components_empty(0u32)
+    c.invalid_slots.push("ring")
+    c.valid_slots.push("charm")
+    c.stack_settings = StackSettings { use_stack_size: false, size_override: 4u16 }
+    let cid: u32 = component_store_insert(mut comps, move c)
+    rs.comp_id = cid
+    assert validate_slot_insert_pure(reg.slots[ri_ring], rs, pt, opts, vt, comps, false).reason == .ComponentInvalid
+    assert validate_slot_insert_pure(reg.slots[ri_charm], rs, pt, opts, vt, comps, false).reason == .ComponentValid
+    assert accessory_max_stack(vt, comps, rs) == 4u32
+
+    // Attribute validator (`used_in_slot_validation`).
+    let ca: AccessoryComponents = accessory_components_empty(0u32)
+    ca.attributes.push(CompAttributeEntry {
+        attribute_id: "minecraft:movement_speed"
+        attribute_hash: prim.id_hash_full("minecraft:movement_speed")
+        modifier_id: "mymod:speed"
+        modifier_hash: prim.id_hash_full("mymod:speed")
+        amount: 0.1f64
+        op: .AddMultipliedTotal
+        slot_name: "ring"
+        slot_hash: prim.id_hash_full("ring")
+        is_stackable: true
+        used_in_slot_validation: true
+    })
+    let ca_id: u32 = component_store_insert(mut comps, move ca)
+    let attr_item: AccessoryStack = stack_of(prim.id_hash_full("mymod:swift_band"), 1u32, 1u16)
+    attr_item.comp_id = ca_id
+    assert validate_slot_insert_pure(reg.slots[ri_ring], attr_item, pt, opts, vt, comps, false).reason == .AttributeMatch
+    assert validate_slot_insert_pure(reg.slots[ri_hat], attr_item, pt, opts, vt, comps, false).state == .Invalid
+
+    // Cosmetic armor slot.
+    let helm: AccessoryStack = stack_of(prim.id_hash_full("minecraft:diamond_helmet"), 1u32, 1u16)
+    helm.equip_slot = marrow.ITEM_EQUIP_HEAD
+    assert validate_slot_insert_pure(reg.slots[ri_ch], helm, pt, opts, vt, comps, false).state == .Valid
+    assert validate_slot_insert_pure(reg.slots[ri_ch], stick, pt, opts, vt, comps, false).state == .Invalid
+
+    // Curse of Binding + META_ID_INVALID.
+    let cursed: AccessoryStack = banner
+    cursed.flags = STACK_FLAG_BINDING_CURSE
+    assert validate_slot_unequip(cursed, false, false, vt).reason == .CurseBound
+    assert validate_slot_unequip(cursed, true, false, vt).state == .Valid
+    let poison: AccessoryStack = banner
+    poison.meta_id = META_ID_INVALID
+    assert validate_slot_insert_pure(reg.slots[ri_hat], poison, pt, opts, vt, comps, false).reason == .MetaUnresolved
+}
+
+test "container_modifiers_traits_attributes_and_render_overrides" {
+    let no_mods: [SlotAmountModifier; 0] = []
+    let reg: SlotRegistry = build_default_registry(no_mods, 1u64)
+    let h: EntityHolder = make_player_holder(reg, Uuid128 { hi: 1u64, lo: 2u64 })
+    let ci_ring: u64 = holder_find_container(h, prim.id_hash_full("ring")) ?? 0u64
+    let ev: Vec<AccessoryStack> = []
+
+    // base=2, +1 = 3, +2*0.5 = 4, *2 = 8.
+    assert container_add_modifier(mut h.containers[ci_ring], "t:a", 1.0f64, .AddValue, true, mut ev)
+    assert container_add_modifier(mut h.containers[ci_ring], "t:b", 0.5f64, .AddMultipliedBase, true, mut ev)
+    assert container_add_modifier(mut h.containers[ci_ring], "t:c", 2.0f64, .AddMultipliedTotal, false, mut ev)
+    assert h.containers[ci_ring].items.len() == 8u64
+    // Reject NaN/Inf and excessive values.
+    assert !container_add_modifier(mut h.containers[ci_ring], "t:nan", 0.0f64 / 0.0f64, .AddValue, true, mut ev)
+    assert !container_add_modifier(mut h.containers[ci_ring], "t:big", 5000.0f64, .AddValue, true, mut ev)
+
+    // Place items in high slot 7 (primary + cosmetic), then shrink -> both evicted cleanly!
+    let r1: AccessoryStack = stack_of(101u64, 1u32, 1u16)
+    let r2: AccessoryStack = stack_of(102u64, 1u32, 1u16)
+    h.containers[ci_ring].items[7u64] = r1
+    h.containers[ci_ring].cosmetics[7u64] = r2
+    container_clear_modifiers(mut h.containers[ci_ring], mut ev)
+    assert h.containers[ci_ring].items.len() == 2u64
+    assert ev.len() == 2u64
+
+    // Cosmetic override & visibility toggle.
+    h.containers[ci_ring].items[0u64] = r1
+    h.containers[ci_ring].cosmetics[0u64] = r2
+    assert container_rendered_stack(h.containers[ci_ring], 0u64, true) == r2
+    assert container_rendered_stack(h.containers[ci_ring], 0u64, false) == r1
+    h.containers[ci_ring].render_visible[0u64] = false
+    assert stack_is_empty(container_rendered_stack(h.containers[ci_ring], 0u64, true))
+
+    // Cosmetic armor override.
+    assert holder_cosmetic_armor_override(h, marrow.ITEM_EQUIP_HEAD, true).is_none()
+    let ci_ch: u64 = holder_find_container(h, prim.id_hash_full(SLOT_COSMETIC_HEAD)) ?? 0u64
+    h.containers[ci_ch].cosmetics[0u64] = r2
+    assert holder_cosmetic_armor_override(h, marrow.ITEM_EQUIP_HEAD, true) == .Some(r2)
+    h.containers[ci_ch].render_visible[0u64] = false
+    assert holder_cosmetic_armor_override(h, marrow.ITEM_EQUIP_HEAD, true) == .Some(stack_empty())
+
+    // ExtraEventHandler traits + totem consumption.
+    let vt: ValidatorTable = validator_table_new()
+    let sp: AccessorySpec = accessory_spec_default(101u64)
+    sp.piglin_neutral = .True
+    sp.walk_on_snow = .True
+    sp.fortune_bonus = 2i16
+    sp.looting_bonus = 1i16
+    assert validator_register_spec(mut vt, sp)
+    let ci_charm: u64 = holder_find_container(h, prim.id_hash_full("charm")) ?? 0u64
+    h.containers[ci_charm].items[0u64] = stack_of(prim.id_hash_full("minecraft:totem_of_undying"), 1u32, 1u16)
+    let tr: WearableTraits = holder_evaluate_traits(h, vt)
+    assert tr.piglin_neutral == .True && tr.walk_on_snow == .True
+    assert tr.fortune_bonus == 2i32 && tr.looting_bonus == 1i32 && tr.has_totem
+    assert holder_consume_first_totem(mut h).is_some()
+    assert !holder_evaluate_traits(h, vt).has_totem
+}
+
+test "death_drop_rules_and_quick_equip" {
+    let b: SlotRegistryBuilder = registry_builder_new()
+    registry_builder_seed_defaults(mut b)
+    assert registry_builder_apply_slot_json(mut b, "hat", "{\"dropRule\":\"KEEP\"}")
+    assert registry_builder_apply_slot_json(mut b, "cape", "{\"dropRule\":\"DROP\"}")
+    assert registry_builder_apply_slot_json(mut b, "belt", "{\"dropRule\":\"DESTROY\"}")
+    let no_mods: [SlotAmountModifier; 0] = []
+    let reg: SlotRegistry = registry_builder_finish(mut b, no_mods, 1u64)
+    let vt: ValidatorTable = validator_table_new()
+    let comps: ComponentStore = component_store_new()
+    let h: EntityHolder = make_player_holder(reg, Uuid128 { hi: 9u64, lo: 9u64 })
+
+    let ci_hat: u64 = holder_find_container(h, prim.id_hash_full("hat")) ?? 0u64
+    let ci_cape: u64 = holder_find_container(h, prim.id_hash_full("cape")) ?? 0u64
+    let ci_belt: u64 = holder_find_container(h, prim.id_hash_full("belt")) ?? 0u64
+    let ci_ring: u64 = holder_find_container(h, prim.id_hash_full("ring")) ?? 0u64
+
+    h.containers[ci_hat].items[0u64] = stack_of(1u64, 1u32, 1u16)
+    h.containers[ci_hat].prev_items[0u64] = stack_of(1u64, 1u32, 1u16)
+    h.containers[ci_cape].items[0u64] = stack_of(2u64, 1u32, 1u16)
+    h.containers[ci_belt].items[0u64] = stack_of(3u64, 1u32, 1u16)
+    let van: AccessoryStack = stack_of(4u64, 1u32, 1u16)
+    van.flags = STACK_FLAG_VANISHING_CURSE
+    h.containers[ci_ring].items[0u64] = van
+    h.containers[ci_ring].items[1u64] = stack_of(5u64, 1u32, 1u16)
+
+    // With keep_inv = false: hat KEEP (prev cleared), cape DROP, belt DESTROY, ring[0] VANISH->DESTROY, ring[1] DROP.
+    let res: DeathDropResult = resolve_death_drops(mut h, reg, vt, mut comps, false, false)
+    assert res.kept_stacks == 1u32
+    assert res.dropped.len() == 2u64
+    assert res.destroyed.len() == 2u64
+    assert stack_is_empty(h.containers[ci_hat].prev_items[0u64])
+    assert h.containers[ci_hat].items[0u64].item_hash == 1u64
+
+    // With keep_inv = true: DEFAULT keeps even vanishing-cursed, while explicit DROP still drops and DESTROY still destroys.
+    h.containers[ci_cape].items[0u64] = stack_of(2u64, 1u32, 1u16)
+    h.containers[ci_belt].items[0u64] = stack_of(3u64, 1u32, 1u16)
+    h.containers[ci_ring].items[0u64] = van
+    let res2: DeathDropResult = resolve_death_drops(mut h, reg, vt, mut comps, true, false)
+    assert res2.kept_stacks == 2u32
+    assert res2.dropped.len() == 1u64 && res2.dropped[0u64].item_hash == 2u64
+    assert res2.destroyed.len() == 1u64 && res2.destroyed[0u64].item_hash == 3u64
+
+    // Quick-equip from hand respects PlayerEquipControl and Curse of Binding on swap.
+    let opts: ContentOptions = content_options_default()
+    let inv: Vec<AccessoryStack> = Vec.filled<AccessoryStack>(PLAYER_INV_SLOTS, stack_empty())
+    let red_b: AccessoryStack = stack_of(prim.id_hash_full("minecraft:red_banner"), 1u32, 16u16)
+    red_b.flags = STACK_FLAG_BINDING_CURSE
+    let blue_b: AccessoryStack = stack_of(prim.id_hash_full("minecraft:blue_banner"), 1u32, 16u16)
+    let h2: EntityHolder = make_player_holder(reg, Uuid128 { hi: 10u64, lo: 10u64 })
+    inv[0u64] = red_b
+    let ctx: EngineCtx = engine_ctx_self(false, false)
+    // MustNotCrouch ignores sneaking.
+    assert !attempt_equip_from_use(mut inv.view_of_mut(), 0u16, true, false, mut h2, reg, opts, vt, comps, ctx, .MustNotCrouch).changed
+    // Disabled ignores.
+    assert !attempt_equip_from_use(mut inv.view_of_mut(), 0u16, false, false, mut h2, reg, opts, vt, comps, ctx, .Disabled).changed
+    // Equips into hat.
+    assert attempt_equip_from_use(mut inv.view_of_mut(), 0u16, false, false, mut h2, reg, opts, vt, comps, ctx, .MustNotCrouch).changed
+    assert stack_is_empty(inv[0u64])
+    // Second banner goes to cape (empty); third banner swaps cape (NOT cursed hat!).
+    inv[0u64] = blue_b
+    assert attempt_equip_from_use(mut inv.view_of_mut(), 0u16, false, false, mut h2, reg, opts, vt, comps, ctx, .MustNotCrouch).changed
+    let green_b: AccessoryStack = stack_of(prim.id_hash_full("minecraft:green_banner"), 1u32, 16u16)
+    inv[0u64] = green_b
+    assert attempt_equip_from_use(mut inv.view_of_mut(), 0u16, false, false, mut h2, reg, opts, vt, comps, ctx, .MustNotCrouch).changed
+    assert inv[0u64].item_hash == blue_b.item_hash
+    let h2_hat: u64 = holder_find_container(h2, prim.id_hash_full("hat")) ?? 0u64
+    assert h2.containers[h2_hat].items[0u64].item_hash == red_b.item_hash
+}
+
+priv fn count_totals(
+    inv: [AccessoryStack],
+    h: EntityHolder,
+    sess: MenuSession,
+    drops: [AccessoryStack],
+    destroyed: [AccessoryStack],
+    keys: [(u64, u32, u32)],
+    mut out: [u64],
+) {
+    for k in 0u64..out.len() { out[k] = 0u64 }
+    for i in 0u64..inv.len() { add_stack_count(inv[i], keys, mut out) }
+    for ci in 0u64..h.containers.len() {
+        for si in 0u64..h.containers[ci].items.len() {
+            add_stack_count(h.containers[ci].items[si], keys, mut out)
+            if si < h.containers[ci].cosmetics.len() {
+                add_stack_count(h.containers[ci].cosmetics[si], keys, mut out)
+            }
+        }
+    }
+    add_stack_count(sess.carried, keys, mut out)
+    for i in 0u64..CRAFT_GRID_SLOTS { add_stack_count(sess.craft[i], keys, mut out) }
+    for i in 0u64..drops.len() { add_stack_count(drops[i], keys, mut out) }
+    for i in 0u64..destroyed.len() { add_stack_count(destroyed[i], keys, mut out) }
+}
+
+priv fn add_stack_count(st: AccessoryStack, keys: [(u64, u32, u32)], mut out: [u64]) {
+    if stack_is_empty(st) { return }
+    assert st.meta_id != META_ID_INVALID
+    assert st.count <= VANILLA_MAX_STACK
+    for k in 0u64..keys.len() {
+        if keys[k].0 == st.item_hash && keys[k].1 == st.meta_id && keys[k].2 == st.comp_id {
+            out[k] += st.count.to_u64()
+            return
+        }
+    }
+    // Unexpected item synthesized out of thin air!
+    assert false
+}
+
+test "randomized_10000_step_strict_conservation" {
+    let b: SlotRegistryBuilder = registry_builder_new()
+    registry_builder_seed_defaults(mut b)
+    assert registry_builder_apply_slot_json(mut b, "belt", "{\"dropRule\":\"KEEP\"}")
+    assert registry_builder_apply_slot_json(mut b, "anklet", "{\"dropRule\":\"DESTROY\"}")
+    assert registry_builder_apply_slot_json(mut b, "shoes", "{\"dropRule\":\"DROP\"}")
+    let no_mods: [SlotAmountModifier; 0] = []
+    let reg: SlotRegistry = registry_builder_finish(mut b, no_mods, 1u64)
+
+    let opts: ContentOptions = content_options_default()
+    opts.allow_glider_equip = true
+    opts.allow_totem_equip = true
+    opts.allow_banner_equip = true
+
+    let vt: ValidatorTable = validator_table_new()
+    let comps: ComponentStore = component_store_new()
+    let c_stack: AccessoryComponents = accessory_components_empty(0u32)
+    c_stack.stack_settings = StackSettings { use_stack_size: false, size_override: 4u16 }
+    let cid_stack: u32 = component_store_insert(mut comps, move c_stack)
+
+    let h_ring: u64 = prim.id_hash_full("test:ring")
+    let h_banner: u64 = prim.id_hash_full("minecraft:red_banner")
+    let h_elytra: u64 = prim.id_hash_full("minecraft:elytra")
+    let h_totem: u64 = prim.id_hash_full("minecraft:totem_of_undying")
+    let h_helm: u64 = prim.id_hash_full("minecraft:iron_helmet")
+    let h_any: u64 = prim.id_hash_full("test:any_charm")
+    let h_junk: u64 = prim.id_hash_full("minecraft:cobblestone")
+    validator_add_tag(mut vt, prim.id_hash_full("accessories:ring"), h_ring)
+    validator_add_tag(mut vt, prim.id_hash_full("accessories:any"), h_any)
+
+    // 8 distinct (item_hash, meta_id, comp_id) identities including cursed & metadata-bearing stacks.
+    let keys: [(u64, u32, u32); 8] = [
+        (h_ring, 0u32, 0u32),
+        (h_ring, 42u32, cid_stack),
+        (h_banner, 0u32, 0u32),
+        (h_banner, 77u32, 0u32),
+        (h_elytra, 99u32, 0u32),
+        (h_totem, 0u32, 0u32),
+        (h_helm, 11u32, 0u32),
+        (h_any, 55u32, 0u32),
+    ]
+    let _ = h_junk
+
+    let inv: Vec<AccessoryStack> = Vec.filled<AccessoryStack>(PLAYER_INV_SLOTS, stack_empty())
+    inv[0u64] = stack_of(h_ring, 8u32, 16u16)
+    let s1: AccessoryStack = stack_of(h_ring, 6u32, 16u16)
+    s1.meta_id = 42u32
+    s1.comp_id = cid_stack
+    inv[1u64] = s1
+    inv[2u64] = stack_of(h_banner, 5u32, 16u16)
+    let s3: AccessoryStack = stack_of(h_banner, 1u32, 1u16)
+    s3.meta_id = 77u32
+    s3.flags = STACK_FLAG_BINDING_CURSE
+    inv[3u64] = s3
+    let s4: AccessoryStack = stack_of(h_elytra, 1u32, 1u16)
+    s4.meta_id = 99u32
+    s4.flags = STACK_FLAG_VANISHING_CURSE
+    inv[4u64] = s4
+    inv[5u64] = stack_of(h_totem, 2u32, 1u16)
+    // Put second totem in slot 6 so each slot respects max_stack=1.
+    inv[5u64] = stack_of(h_totem, 1u32, 1u16)
+    inv[6u64] = stack_of(h_totem, 1u32, 1u16)
+    let s7: AccessoryStack = stack_of(h_helm, 1u32, 1u16)
+    s7.meta_id = 11u32
+    s7.equip_slot = marrow.ITEM_EQUIP_HEAD
+    inv[7u64] = s7
+    let s8: AccessoryStack = stack_of(h_any, 10u32, 16u16)
+    s8.meta_id = 55u32
+    inv[8u64] = s8
+
+    let uuid: Uuid128 = Uuid128 { hi: 0xDEAD_BEEFu64, lo: 0xCAFE_BABEu64 }
+    let pt: u64 = prim.id_hash_full("minecraft:player")
+    let holder: EntityHolder = make_player_holder(reg, uuid)
+    let sess: MenuSession = menu_session_new(1u32, uuid, uuid, 0u64, pt, 1u32, false)
+    let drops: Vec<AccessoryStack> = []
+    let destroyed: Vec<AccessoryStack> = []
+
+    let expected: [u64; 8] = [0u64; 8]
+    let actual: [u64; 8] = [0u64; 8]
+    count_totals(inv.view_of(), holder, sess, drops.view_of(), destroyed.view_of(), keys, mut expected)
+
+    let rng: u64 = 0x6D61_7272_6F77_2026u64
+    let prefer_cos: bool = false
+    let empty_mcp: [SavedMcp1Entry; 0] = []
+    let empty_bytes: [u8; 0] = []
+    let empty_tags: [u64; 0] = []
+    let bound: Vec<u64> = registry_entity_slot_indices_pure(reg, pt, empty_tags)
+
+    for step in 0u64..10_000u64 {
+        let r: u64 = xorshift64(mut rng)
+        let action: u64 = r % 100u64
+        let ctx: EngineCtx = engine_ctx_self(false, prefer_cos)
+
+        if action < 70u64 {
+            // Random menu click (Survival: Clone MUST be a no-op!).
+            let tr: u64 = xorshift64(mut rng) % 10u64
+            let target: ClickTarget = if tr < 4u64 {
+                .PlayerInv { slot: (xorshift64(mut rng) % 41u64).to_u16() }
+            } else if tr < 8u64 {
+                let ci: u64 = xorshift64(mut rng) % holder.containers.len()
+                let n: u64 = holder.containers[ci].items.len()
+                let idx: u32 = if n == 0u64 { 0u32 } else { (xorshift64(mut rng) % n).to_u32() }
+                .Accessory {
+                    slot_hash: holder.containers[ci].slot_hash
+                    index: idx
+                    cosmetic: (xorshift64(mut rng) & 1u64) == 1u64
+                }
+            } else if tr == 8u64 {
+                .CraftInput { slot: (xorshift64(mut rng) % 4u64).to_u8() }
+            } else {
+                .Outside
+            }
+            let kr: u64 = xorshift64(mut rng) % 7u64
+            let kind: ClickKind = if kr == 0u64 { .Left }
+                else if kr == 1u64 { .Right }
+                else if kr == 2u64 { .QuickMove }
+                else if kr == 3u64 { .HotbarSwap { bar_slot: (xorshift64(mut rng) % 9u64).to_u8() } }
+                else if kr == 4u64 { .Drop { full_stack: (xorshift64(mut rng) & 1u64) == 1u64 } }
+                else if kr == 5u64 { .Clone }
+                else { .PickupAllMatching }
+            let out: ClickOutcome = apply_menu_click(
+                mut sess, mut inv.view_of_mut(), mut holder, reg, opts, vt, comps, ctx, target, kind,
+            )
+            for di in 0u64..out.drops.len() { drops.push(out.drops[di]) }
+        } else if action < 76u64 {
+            // QuickCraft drag-paint (mode 3 creative clone must be rejected in Survival).
+            let mode: u8 = ((xorshift64(mut rng) % 3u64) + 1u64).to_u8()
+            let t0: u16 = (xorshift64(mut rng) % 12u64).to_u16()
+            let t1: u16 = (xorshift64(mut rng) % 12u64).to_u16()
+            let t2: u16 = (100u64 + (xorshift64(mut rng) % 4u64)).to_u16()
+            let ts: [u16; 3] = [t0, t1, t2]
+            let _ = apply_quick_craft(mut sess, mut inv.view_of_mut(), mode, ts, false)
+        } else if action < 82u64 {
+            // Right-click quick-equip from hand.
+            let hs: u16 = (xorshift64(mut rng) % 9u64).to_u16()
+            let out: ClickOutcome = attempt_equip_from_use(
+                mut inv.view_of_mut(), hs, false, false, mut holder, reg, opts, vt, comps, ctx, .MustNotCrouch,
+            )
+            for di in 0u64..out.drops.len() { drops.push(out.drops[di]) }
+        } else if action < 86u64 {
+            // Toggle cosmetic mode & visibility.
+            prefer_cos = !prefer_cos
+            let ci: u64 = xorshift64(mut rng) % holder.containers.len()
+            if holder.containers[ci].render_visible.len() > 0u64 {
+                holder.containers[ci].render_visible[0u64] = !holder.containers[ci].render_visible[0u64]
+            }
+        } else if action < 90u64 {
+            // Grow/shrink ring slot modifier (evicted items returned to inv/drops).
+            let ci: u64 = holder_find_container(holder, prim.id_hash_full("ring")) ?? 0u64
+            let ev: Vec<AccessoryStack> = []
+            if (xorshift64(mut rng) & 1u64) == 0u64 {
+                let _ = container_add_modifier(mut holder.containers[ci], "fuzz:ring", 3.0f64, .AddValue, true, mut ev)
+            } else {
+                let _ = container_remove_modifier(mut holder.containers[ci], prim.id_hash_full("fuzz:ring"), mut ev)
+            }
+            for ei in 0u64..ev.len() {
+                let rem: AccessoryStack = insert_into_player_inv(mut inv.view_of_mut(), ev[ei], true)
+                if !stack_is_empty(rem) { drops.push(rem) }
+            }
+        } else if action < 94u64 {
+            // Refund session (Escape/close) and pick up some dropped items back into inventory to keep churn high!
+            let _ = refund_session_stacks(mut sess, mut inv.view_of_mut(), mut drops)
+            let picked: u64 = 0u64
+            while !drops.is_empty() && picked < 3u64 {
+                if (try drops.pop()) is .Ok { value } {
+                    let rem: AccessoryStack = insert_into_player_inv(mut inv.view_of_mut(), value, true)
+                    if !stack_is_empty(rem) {
+                        drops.push(rem)
+                        break
+                    }
+                }
+                picked += 1u64
+            }
+        } else if action < 97u64 {
+            // Death drop resolution (only rarely, keeps pool alive via keep_inv half the time).
+            let ki: bool = (xorshift64(mut rng) & 1u64) == 0u64
+            let dr: DeathDropResult = resolve_death_drops(mut holder, reg, vt, mut comps, ki, false)
+            for di in 0u64..dr.dropped.len() { drops.push(dr.dropped[di]) }
+            for di in 0u64..dr.destroyed.len() { destroyed.push(dr.destroyed[di]) }
+        } else if action < 99u64 {
+            // Revalidate after toggling banner/glider flag (then restore).
+            let prev_b: bool = opts.allow_banner_equip
+            opts.allow_banner_equip = (xorshift64(mut rng) & 1u64) == 0u64
+            let ev: Vec<AccessoryStack> = []
+            let _ = revalidate_holder_pure(mut holder, reg, bound.view_of(), opts, vt, comps, ctx, mut ev)
+            for ei in 0u64..ev.len() {
+                let rem: AccessoryStack = insert_into_player_inv(mut inv.view_of_mut(), ev[ei], true)
+                if !stack_is_empty(rem) { drops.push(rem) }
+            }
+            opts.allow_banner_equip = prev_b
+        } else {
+            // Full `.msav` envelope save -> reload round-trip (in-session meta preserved).
+            let .Some(enc) = encode_holder_envelope(holder, step, empty_mcp) else {
+        assert false
+        return
+    }
+            let .Some(dec) = decode_holder_envelope(enc.view_of(), empty_bytes, false) else {
+        assert false
+        return
+    }
+            holder = dec.holder
+        }
+
+        count_totals(inv.view_of(), holder, sess, drops.view_of(), destroyed.view_of(), keys, mut actual)
+        for k in 0u64..8u64 {
+            assert actual[k] == expected[k]
+        }
+    }
+}
+
+test "save_codec_roundtrip_backup_recovery_and_corruption" {
+    let no_mods: [SlotAmountModifier; 0] = []
+    let reg: SlotRegistry = build_default_registry(no_mods, 1u64)
+    let u: Uuid128 = Uuid128 { hi: 0x1122_3344_5566_7788u64, lo: 0x99AA_BBCC_DDEE_FF00u64 }
+    let h: EntityHolder = make_player_holder(reg, u)
+    let ci_ring: u64 = holder_find_container(h, prim.id_hash_full("ring")) ?? 0u64
+    let ev: Vec<AccessoryStack> = []
+    assert container_add_modifier(mut h.containers[ci_ring], "m:perm", 2.0f64, .AddValue, true, mut ev)
+    assert container_add_modifier(mut h.containers[ci_ring], "m:temp", 1.0f64, .AddValue, false, mut ev)
+    let st: AccessoryStack = stack_of(prim.id_hash_full("minecraft:red_banner"), 1u32, 16u16)
+    st.meta_id = 123u32
+    st.flags = STACK_FLAG_GLINT | STACK_FLAG_BINDING_CURSE
+    h.containers[ci_ring].items[0u64] = st
+    h.containers[ci_ring].render_visible[0u64] = false
+    h.options.show_unused_slots = true
+    h.options.column_amount = 4u8
+    h.options.filtered_groups.push(prim.id_hash_full("head"))
+
+    let empty_mcp: [SavedMcp1Entry; 0] = []
+    let empty: [u8; 0] = []
+    let .Some(enc) = encode_holder_envelope(h, 42u64, empty_mcp) else {
+        assert false
+        return
+    }
+
+    // Clean decode: persistent modifier kept, transient dropped, unresolved JVM meta tagged when requested.
+    let .Some(dec) = decode_holder_envelope(enc.view_of(), empty, true) else {
+        assert false
+        return
+    }
+    assert !dec.recovered_from_backup
+    assert dec.holder.uuid == u
+    assert dec.holder.options.show_unused_slots && dec.holder.options.column_amount == 4u8
+    assert dec.holder.options.filtered_groups.len() == 1u64
+    let dci: u64 = holder_find_container(dec.holder, prim.id_hash_full("ring")) ?? 0u64
+    assert dec.holder.containers[dci].modifiers.len() == 1u64
+    assert dec.holder.containers[dci].modifiers[0u64].id == "m:perm"
+    assert !dec.holder.containers[dci].render_visible[0u64]
+    assert stack_is_meta_unresolved(dec.holder.containers[dci].items[0u64])
+
+    // Bit-flip primary -> recovers from backup!
+    let bad: Vec<u8> = Vec.with_capacity<u8>(enc.len())
+    for i in 0u64..enc.len() { bad.push(enc[i]) }
+    bad[bad.len() / 2u64] = bad[bad.len() / 2u64] ^ 0x80u8
+    assert decode_holder_envelope(bad.view_of(), empty, false).is_none()
+    let .Some(rec) = decode_holder_envelope(bad.view_of(), enc.view_of(), false) else {
+        assert false
+        return
+    }
+    assert rec.recovered_from_backup
+
+    // Truncations rejected cleanly.
+    let step: u64 = if enc.len() > 20u64 { enc.len() / 20u64 } else { 1u64 }
+    let t: u64 = 0u64
+    while t < enc.len() {
+        assert decode_holder_envelope(enc.view_of()[0u64..t], empty, false).is_none()
+        t += step
+    }
+
+    // Index round-trip.
+    let uuids: [Uuid128; 1] = [u]
+    let .Some(ienc) = encode_index_envelope(uuids, 42u64) else {
+        assert false
+        return
+    }
+    let .Some(idec) = decode_index_envelope(ienc.view_of(), empty) else {
+        assert false
+        return
+    }
+    assert idec.len() == 1u64 && idec[0u64] == u
+}
+
+test "protocol_roundtrip_spoofed_c2s_and_rate_limiter" {
+    let p1: Vec<u8> = encode_c2s(.SlotClick {
+        screen_rev: 7u32
+        target: .Accessory { slot_hash: prim.id_hash_full("hat"), index: 0u32, cosmetic: true }
+        kind: .HotbarSwap { bar_slot: 3u8 }
+    })
+    assert decode_c2s(p1.view_of()).is_some()
+    // Trailing byte rejected.
+    let p1_extra: Vec<u8> = Vec.with_capacity<u8>(p1.len() + 1u64)
+    for i in 0u64..p1.len() { p1_extra.push(p1[i]) }
+    p1_extra.push(0u8)
+    assert decode_c2s(p1_extra.view_of()).is_none()
+    // Bad magic / bad version / truncated.
+    let bad_m: [u8; 4] = [0u8, 0u8, 1u8, 7u8]
+    let bad_v: [u8; 4] = [0x41u8, 0x43u8, 99u8, 7u8]
+    let bad_t: [u8; 4] = [0x41u8, 0x43u8, 1u8, 200u8]
+    assert decode_c2s(bad_m).is_none()
+    assert decode_c2s(bad_v).is_none()
+    assert decode_c2s(bad_t).is_none()
+    // Out-of-range player slot (41) and bar_slot (9).
+    let bad_slot: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .PlayerInv { slot: 41u16 }, kind: .Left })
+    assert decode_c2s(bad_slot.view_of()).is_none()
+    let bad_bar: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .PlayerInv { slot: 0u16 }, kind: .HotbarSwap { bar_slot: 9u8 } })
+    assert decode_c2s(bad_bar.view_of()).is_none()
+    // Out-of-range accessory index (64).
+    let bad_idx: Vec<u8> = encode_c2s(.CosmeticToggle { screen_rev: 1u32, slot_hash: 5u64, index: 64u32 })
+    assert decode_c2s(bad_idx.view_of()).is_none()
+    // S2C SyncOverrides & Feedback round-trip.
+    let s1: Vec<u8> = encode_s2c(.SyncOverrides { content: content_options_default() })
+    assert decode_s2c(s1.view_of()).is_some()
+    let s2: Vec<u8> = encode_s2c(.Feedback { is_error: true, text: "Denied" })
+    assert decode_s2c(s2.view_of()).is_some()
+
+    // Rate limiter.
+    let rl: RateLimiter = rate_limiter_new()
+    assert !rate_limiter_allow(mut rl, 0u32, 10u64)
+    for _i in 0u32..RATE_LIMIT_MAX_PER_SEC {
+        assert rate_limiter_allow(mut rl, 5u32, 10u64)
+    }
+    assert !rate_limiter_allow(mut rl, 5u32, 15u64)
+    assert rate_limiter_allow(mut rl, 5u32, 30u64)
+    rate_limiter_remove(mut rl, 5u32)
+}
+
+test "api_v1_contract_and_yigd_grave_roundtrip" {
+    let no_mods: [SlotAmountModifier; 0] = []
+    let reg: SlotRegistry = build_default_registry(no_mods, 1u64)
+    let holders: HolderStore = holder_store_new()
+    let vt: ValidatorTable = validator_table_new()
+    let comps: ComponentStore = component_store_new()
+    let u: Uuid128 = Uuid128 { hi: 7u64, lo: 8u64 }
+    holders.holders.push(make_player_holder(reg, u))
+
+    let ring_h: u64 = prim.id_hash_full("ring")
+    let item_h: u64 = prim.id_hash_full("artifacts:cloud_in_a_bottle")
+    let st: AccessoryStack = stack_of(item_h, 1u32, 1u16)
+
+    // SetSlot denied without allow_write.
+    let (op_set, req_set) = encode_api_request(.SetSlot { uuid: u, slot_hash: ring_h, index: 0u32, cosmetic: false, stack: st })
+    let r_den: Vec<u8> = handle_api_call(mut holders, reg, mut vt, mut comps, false, 2u32, false, op_set, req_set.view_of())
+    assert decode_api_response(r_den.view_of()) is .Some(.Error { status: 3u8 })
+
+    // SetSlot allowed with allow_write.
+    let r_ok: Vec<u8> = handle_api_call(mut holders, reg, mut vt, mut comps, false, 2u32, true, op_set, req_set.view_of())
+    assert decode_api_response(r_ok.view_of()) is .Some(.Slot { entry: _ })
+
+    // IsEquipped returns true.
+    let (op_is, req_is) = encode_api_request(.IsEquipped { uuid: u, item_hash: item_h })
+    let r_is: Vec<u8> = handle_api_call(mut holders, reg, mut vt, mut comps, false, 2u32, false, op_is, req_is.view_of())
+    assert decode_api_response(r_is.view_of()) is .Some(.Bool { value: true })
+
+    // yigd ExtractDeathDrops -> RestoreSlots (with occupied slot returning overflow).
+    let (op_ex, req_ex) = encode_api_request(.ExtractDeathDrops { uuid: u, keep_inventory: false })
+    let r_ex: Vec<u8> = handle_api_call(mut holders, reg, mut vt, mut comps, false, 3u32, true, op_ex, req_ex.view_of())
+    let .Some(.Entries { entries }) = decode_api_response(r_ex.view_of()) else {
+        assert false
+        return
+    }
+    assert entries.len() == 1u64 && entries[0u64].stack.item_hash == item_h
+
+    // Restore into empty slot -> 0 overflow.
+    let copy_e: Vec<ApiSlotEntry> = [entries[0u64]]
+    let (op_rs, req_rs) = encode_api_request(.RestoreSlots { uuid: u, entries: move copy_e })
+    let r_rs: Vec<u8> = handle_api_call(mut holders, reg, mut vt, mut comps, false, 3u32, true, op_rs, req_rs.view_of())
+    let .Some(.Entries { entries: ov1 }) = decode_api_response(r_rs.view_of()) else {
+        assert false
+        return
+    }
+    assert ov1.is_empty()
+
+    // Restore again into occupied slot -> 1 overflow (never overwrites/voids!).
+    let r_rs2: Vec<u8> = handle_api_call(mut holders, reg, mut vt, mut comps, false, 3u32, true, op_rs, req_rs.view_of())
+    let .Some(.Entries { entries: ov2 }) = decode_api_response(r_rs2.view_of()) else {
+        assert false
+        return
+    }
+    assert ov2.len() == 1u64
+}
+
+test "commands_and_overlay_button_placement" {
+    assert parse_client_command("/accessories config") == .OpenConfig
+    assert parse_client_command("accessories config") == .OpenConfig
+    assert parse_client_command("/accessories edit") == .PassThrough
+    assert parse_server_command("/give @p stone") is .Ignore
+    assert parse_server_command("/accessories feature enable glider") is .Feature { enable: true, feature: .Glider }
+    assert parse_server_command("/accessories dump slots") is .Dump { kind: .Slots }
+    assert parse_server_command("/accessories slot modifier @s ring mymod:r add 2 add_value false") is .SlotModAdd { target: _, slot: _, id: _, amount: _, op: .AddValue, persistent: false }
+    assert parse_server_command("/accessories slot modifier @s ring mymod:r add NaN add_value") is .Usage { message: _ }
+    assert parse_server_command("/accessories item replace entity @s hat/0 with red_banner 1") is .ItemReplaceWith { target: _, path: _, item_id: _, count: 1u32 }
+    assert parse_server_command("/accessories enchant @s minecraft:mending 1") is .BlockedOnCore { subcommand: _, gap_id: _ }
+    assert parse_server_command("/accessories components slot add valid hat") is .BlockedOnCore { subcommand: _, gap_id: _ }
+
+    // Overlay button shifts cleanly with recipe book `left_pos`.
+    let cfg: Config = config_default()
+    let menu: marrow.MenuInfo = marrow.menu_info_empty()
+    menu.container_id = 0i32
+    menu.menu_type_hash = 0u64
+    menu.slot_count = 46u32
+    let info: marrow.MenuScreenInfo = marrow.menu_screen_info_empty()
+    info.container_id = 0i32
+    info.left_pos = 232i32
+    info.top_pos = 97i32
+    info.image_width = 176i32
+    info.image_height = 166i32
+    let .Some(b1) = compute_injected_button(cfg, menu, info) else {
+        assert false
+        return
+    }
+    assert b1.x == 298i32 && b1.y == 105i32
+    // Recipe book opens -> left_pos shifts +77.
+    info.left_pos = 309i32
+    let .Some(b2) = compute_injected_button(cfg, menu, info) else {
+        assert false
+        return
+    }
+    assert b2.x == 375i32 && b2.y == 105i32
+    assert injected_button_contains(b2, 378.0f64, 108.0f64)
+    assert !injected_button_contains(b2, 383.0f64, 108.0f64)
+    // Creative non-inventory tab -> hidden; inventory tab -> (left + 96, top + 6).
+    info.flags = marrow.MENU_SCREEN_FLAG_CREATIVE
+    assert compute_injected_button(cfg, menu, info).is_none()
+    info.flags = marrow.MENU_SCREEN_FLAG_CREATIVE | marrow.MENU_SCREEN_FLAG_CREATIVE_INV_TAB
+    let .Some(bc) = compute_injected_button(cfg, menu, info) else {
+        assert false
+        return
+    }
+    assert bc.x == 309i32 + 96i32 && bc.y == 97i32 + 6i32
+    // MarrowScreen -> hidden; chest -> hidden.
+    info.flags = marrow.MENU_SCREEN_FLAG_MARROW_SCREEN
+    assert compute_injected_button(cfg, menu, info).is_none()
+    info.flags = 0u32
+    info.container_id = 3i32
+    menu.menu_type_hash = prim.id_hash_full("minecraft:generic_9x3")
+    assert compute_injected_button(cfg, menu, info).is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_zero_alloc_probe(
+    reg: SlotRegistry,
+    h: EntityHolder,
+    cfg: Config,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    st: AccessoryStack,
+    menu: marrow.MenuInfo,
+    info: marrow.MenuScreenInfo,
+) -> bool {
+    let vr: ActionResponse = validate_slot_insert_pure(reg.slots[1u64], st, h.entity_type_hash, cfg.content, vt, comps, false)
+    let ur: ActionResponse = validate_slot_unequip(st, false, false, vt)
+    let tr: WearableTraits = holder_evaluate_traits(h, vt)
+    let sz: u32 = container_compute_size(h.containers[0u64])
+    let rs: AccessoryStack = container_rendered_stack(h.containers[0u64], 0u64, true)
+    let eq: bool = holder_is_equipped(h, st.item_hash)
+    let att: WornAttachment = default_worn_attachment(reg.slots[1u64].name_hash, 0u32, false)
+    let btn: Option<InjectedButton> = compute_injected_button(cfg, menu, info)
+    let dk: resource.ResourceKey = stack_to_drop_key(st)
+    let bk: u64 = holder_blob_key(h.uuid, false)
+    vr.state == .Valid && ur.state == .Valid && tr.fortune_bonus == 0i32
+        && sz >= 1u32 && stack_is_empty(rs) && !eq && att.scale > 0.0f32
+        && btn.is_some() && !resource.key_is_empty(dk) && bk != 0u64
+}
+
+test "hot_paths_zero_heap_allocs" {
+    let cfg: Config = config_default()
+    let reg: SlotRegistry = build_default_registry(cfg.modifiers.view_of(), 1u64)
+    let h: EntityHolder = make_player_holder(reg, Uuid128 { hi: 1u64, lo: 1u64 })
+    let vt: ValidatorTable = validator_table_new()
+    let comps: ComponentStore = component_store_new()
+    let banner: AccessoryStack = stack_of(prim.id_hash_full("minecraft:red_banner"), 1u32, 16u16)
+    let menu: marrow.MenuInfo = marrow.menu_info_empty()
+    menu.slot_count = 46u32
+    let info: marrow.MenuScreenInfo = marrow.menu_screen_info_empty()
+    info.image_width = 176i32
+    info.image_height = 166i32
+    assert hot_path_zero_alloc_probe(reg, h, cfg, vt, comps, banner, menu, info)
+}

@@ -1,0 +1,1364 @@
+namespace accessories
+
+// Pure, deterministic, strictly conserving container-click, quick-equip,
+// death-drop, revalidation, and session-refund engine.
+//
+// Invariant (verified by 10,000-step randomized property tests):
+// For every non-Creative operation, the multiset of `(item_hash, meta_id, comp_id)`
+// across `player_inv[0..41] + holder.(items|cosmetics) + session.carried + session.craft[0..4] + drops + destroyed`
+// is strictly conserved (zero dupe, zero void).
+
+/// Target slot addressed by a menu click inside `AccessoriesScreen`.
+@derive(Copy, Eq)
+pub enum ClickTarget {
+    /// Vanilla player inventory slot (`0..8` hotbar, `9..35` main, `36..39` armor, `40` offhand).
+    PlayerInv { pub slot: u16 }
+    /// Accessory or cosmetic slot on the session's target `EntityHolder`.
+    Accessory { pub slot_hash: u64, pub index: u32, pub cosmetic: bool }
+    /// 2x2 crafting grid input slot (`0..=3`).
+    CraftInput { pub slot: u8 }
+    /// 2x2 crafting grid result slot (read-only until server-side craft match lands).
+    CraftOutput
+    /// Click on the dark backdrop outside all panels (drops carried stack).
+    Outside
+}
+
+/// Wire-safe click action corresponding to `marrow.SlotAction`.
+@derive(Copy, Eq)
+pub enum ClickKind {
+    /// Left-click: pick up, place all, merge, or swap.
+    Left
+    /// Right-click: split half, place one, or swap.
+    Right
+    /// Shift-click quick-move between paired inventories.
+    QuickMove
+    /// Number-key swap with hotbar slot `0..=8`.
+    HotbarSwap { pub bar_slot: u8 }
+    /// Drop one (`false`) or full stack (`true`).
+    Drop { pub full_stack: bool }
+    /// Creative-only middle-click clone.
+    Clone
+    /// Double-click gather matching stacks into cursor (or normal left-click if cursor empty).
+    PickupAllMatching
+}
+
+/// Converts a `marrow.SlotAction` to `ClickKind` (`.None` for `.None` and `.QuickCraft`).
+@budget(max_heap_allocs: 0)
+pub fn click_kind_from_slot_action(act: marrow.SlotAction) -> Option<ClickKind> {
+    match act {
+        .None => .None,
+        .PickupAll => .Some(.Left),
+        .PlaceAll => .Some(.Left),
+        .PickupHalf => .Some(.Right),
+        .PlaceOne => .Some(.Right),
+        .QuickMove => .Some(.QuickMove),
+        .HotbarSwap { bar_slot } => if bar_slot <= 8u8 { .Some(.HotbarSwap { bar_slot: bar_slot }) } else { .None },
+        .Drop { full_stack } => .Some(.Drop { full_stack: full_stack }),
+        .Clone => .Some(.Clone),
+        .PickupAllMatching => .Some(.PickupAllMatching),
+        .QuickCraft { drag_mode: _, slot_count: _ } => .None,
+    }
+}
+
+/// Server-side open `AccessoriesScreen` session for one player (strictly session-only, never saved).
+pub struct MenuSession {
+    /// Viewer player entity ID.
+    pub player_id: u32
+    /// Viewer player persistent UUID.
+    pub player_uuid: Uuid128
+    /// Target entity persistent UUID (equals `player_uuid` when viewing self).
+    pub target_uuid: Uuid128
+    /// Target entity live handle (`0` when viewing self).
+    pub target_entity_bits: u64
+    /// Target entity type hash.
+    pub target_type_hash: u64
+    /// Monotonic revision guarding against stale/replayed `NetC2s` clicks.
+    pub screen_rev: u32
+    /// Cursor-carried stack owned by this session.
+    pub carried: AccessoryStack
+    /// 2x2 crafting grid input slots (refunded on close/disconnect/death).
+    pub craft: [AccessoryStack; 4]
+    /// 2x2 crafting grid preview output slot.
+    pub craft_out: AccessoryStack
+    /// `true` if opened with admin/command override on another entity.
+    pub admin_override: bool
+}
+
+/// Creates a new `MenuSession`.
+pub fn menu_session_new(
+    player_id: u32,
+    player_uuid: Uuid128,
+    target_uuid: Uuid128,
+    target_entity_bits: u64,
+    target_type_hash: u64,
+    screen_rev: u32,
+    admin_override: bool,
+) -> MenuSession {
+    MenuSession {
+        player_id: player_id
+        player_uuid: player_uuid
+        target_uuid: target_uuid
+        target_entity_bits: target_entity_bits
+        target_type_hash: target_type_hash
+        screen_rev: screen_rev
+        carried: stack_empty()
+        craft: [stack_empty(); 4]
+        craft_out: stack_empty()
+        admin_override: admin_override
+    }
+}
+
+/// Result of applying one `apply_menu_click` or `apply_quick_craft`.
+pub struct ClickOutcome {
+    /// `true` if any slot, carried stack, or drop changed.
+    pub changed: bool
+    /// `true` if `holder` was mutated.
+    pub holder_changed: bool
+    /// `true` if `player_inv` was mutated.
+    pub inv_changed: bool
+    /// `true` if an accessory was newly equipped (triggers equip sound).
+    pub equipped_sound_hash: u64
+    /// `true` when `equipped_sound_hash` should play (uses default generic armor sound when `0`).
+    pub play_equip_sound: bool
+    /// Stacks to spawn as dropped `ItemEntity`s in the world.
+    pub drops: Vec<AccessoryStack>
+    /// Rejection reason when `!changed` due to a rule check.
+    pub reason: ReasonCode
+}
+
+/// Returns an unchanged `ClickOutcome`.
+pub fn click_outcome_none(reason: ReasonCode) -> ClickOutcome {
+    ClickOutcome {
+        changed: false
+        holder_changed: false
+        inv_changed: false
+        equipped_sound_hash: 0u64
+        play_equip_sound: false
+        drops: []
+        reason: reason
+    }
+}
+
+/// Pure validation context passed into `engine.blood` so the exact same code runs
+/// in live server hooks (with pre-populated `tag_hits`) and 10,000-step unit tests.
+pub struct EngineCtx {
+    /// Whether the acting player is in Creative mode.
+    pub is_creative: bool
+    /// Whether the acting player is viewing/editing themselves.
+    pub is_self: bool
+    /// Whether the caller is permitted to modify the target entity.
+    pub can_modify: bool
+    /// Whether the viewer currently has cosmetic mode toggled on (affects shift-click target).
+    pub prefer_cosmetic: bool
+    /// Pre-evaluated `(slot_hash, item_hash)` live `Data.tag_has` matches for this click.
+    pub live_tag_hits: Vec<TagPair>
+}
+
+/// Creates a default `EngineCtx` for a player editing themselves.
+pub fn engine_ctx_self(is_creative: bool, prefer_cosmetic: bool) -> EngineCtx {
+    EngineCtx {
+        is_creative: is_creative
+        is_self: true
+        can_modify: true
+        prefer_cosmetic: prefer_cosmetic
+        live_tag_hits: []
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ctx_tag_hit(ctx: EngineCtx, slot_tag_hash: u64, item_hash: u64) -> bool {
+    let i: u64 = 0u64
+    while i < ctx.live_tag_hits.len() {
+        if ctx.live_tag_hits[i].tag_hash == slot_tag_hash && ctx.live_tag_hits[i].entry_hash == item_hash {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Checks `AllowEntityModificationCallback` default rule (blacklist -> owner's pet -> whitelist -> admin).
+@budget(max_heap_allocs: 0)
+pub fn can_modify_entity(
+    is_self: bool,
+    is_blacklisted: bool,
+    is_owners_pet: bool,
+    is_whitelisted: bool,
+    is_admin: bool,
+) -> bool {
+    if is_self || is_admin { return true }
+    if is_blacklisted { return false }
+    is_owners_pet || is_whitelisted
+}
+
+@budget(max_heap_allocs: 0)
+priv fn equip_sound_for(vt: ValidatorTable, st: AccessoryStack) -> u64 {
+    if validator_find_spec(vt, st.item_hash) is .Some(spec) {
+        if spec.equip_sound_hash != 0u64 {
+            return spec.equip_sound_hash
+        }
+    }
+    prim.id_hash_full("minecraft:item.armor.equip_generic")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn item_cap(st: AccessoryStack) -> u32 {
+    if st.max_stack == 0u16 { 64u32 }
+    else if st.max_stack > 99u16 { 99u32 }
+    else { st.max_stack.to_u32() }
+}
+
+/// Inserts as much of `incoming` as fits into `player_inv[0..36]` (hotbar first when `hotbar_first`).
+/// Returns the uninserted remainder (empty when all inserted).
+@budget(max_heap_allocs: 0)
+pub fn insert_into_player_inv(
+    mut player_inv: [AccessoryStack],
+    incoming: AccessoryStack,
+    hotbar_first: bool,
+) -> AccessoryStack {
+    let rem: AccessoryStack = stack_norm(incoming)
+    if stack_is_empty(rem) || stack_is_poisoned(rem) || stack_is_meta_unresolved(rem) {
+        return rem
+    }
+    if player_inv.len() < 36u64 {
+        return rem
+    }
+    let cap: u32 = item_cap(rem)
+
+    // Pass 1: merge into existing matching stacks.
+    if cap > 1u32 {
+        let step: u64 = 0u64
+        while step < 36u64 && !stack_is_empty(rem) {
+            let idx: u64 = inv_order_idx(step, hotbar_first)
+            let cur: AccessoryStack = player_inv[idx]
+            if stack_same_item_components(cur, rem) && cur.count < cap {
+                let space: u32 = cap - cur.count
+                let take: u32 = if rem.count < space { rem.count } else { space }
+                player_inv[idx] = stack_with_count(cur, cur.count + take)
+                rem = stack_with_count(rem, rem.count - take)
+            }
+            step += 1u64
+        }
+    }
+
+    // Pass 2: place into empty slots.
+    let step: u64 = 0u64
+    while step < 36u64 && !stack_is_empty(rem) {
+        let idx: u64 = inv_order_idx(step, hotbar_first)
+        if stack_is_empty(player_inv[idx]) {
+            let take: u32 = if rem.count < cap { rem.count } else { cap }
+            player_inv[idx] = stack_with_count(rem, take)
+            rem = stack_with_count(rem, rem.count - take)
+        }
+        step += 1u64
+    }
+    rem
+}
+
+@budget(max_heap_allocs: 0)
+priv fn inv_order_idx(step: u64, hotbar_first: bool) -> u64 {
+    if hotbar_first {
+        step
+    } else if step < 27u64 {
+        9u64 + step
+    } else {
+        step - 27u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn insert_into_range(
+    mut player_inv: [AccessoryStack],
+    start: u64,
+    end: u64,
+    incoming: AccessoryStack,
+) -> AccessoryStack {
+    let rem: AccessoryStack = stack_norm(incoming)
+    if stack_is_empty(rem) || stack_is_poisoned(rem) || stack_is_meta_unresolved(rem) {
+        return rem
+    }
+    let cap: u32 = item_cap(rem)
+    if cap > 1u32 {
+        let i: u64 = start
+        while i < end && !stack_is_empty(rem) {
+            let cur: AccessoryStack = player_inv[i]
+            if stack_same_item_components(cur, rem) && cur.count < cap {
+                let space: u32 = cap - cur.count
+                let take: u32 = if rem.count < space { rem.count } else { space }
+                player_inv[i] = stack_with_count(cur, cur.count + take)
+                rem = stack_with_count(rem, rem.count - take)
+            }
+            i += 1u64
+        }
+    }
+    let i: u64 = start
+    while i < end && !stack_is_empty(rem) {
+        if stack_is_empty(player_inv[i]) {
+            let take: u32 = if rem.count < cap { rem.count } else { cap }
+            player_inv[i] = stack_with_count(rem, take)
+            rem = stack_with_count(rem, rem.count - take)
+        }
+        i += 1u64
+    }
+    rem
+}
+
+/// Refunds `session.carried` and `session.craft[0..4]` into `player_inv[0..36]`,
+/// appending any overflow into `drops`. Returns `true` if anything was refunded or dropped.
+pub fn refund_session_stacks(
+    mut session: MenuSession,
+    mut player_inv: [AccessoryStack],
+    mut drops: Vec<AccessoryStack>,
+) -> bool {
+    let any: bool = false
+    if !stack_is_empty(session.carried) {
+        let rem: AccessoryStack = insert_into_player_inv(mut player_inv, session.carried, true)
+        session.carried = stack_empty()
+        if !stack_is_empty(rem) { drops.push(rem) }
+        any = true
+    }
+    for i in 0u64..CRAFT_GRID_SLOTS {
+        if !stack_is_empty(session.craft[i]) {
+            let rem: AccessoryStack = insert_into_player_inv(mut player_inv, session.craft[i], true)
+            session.craft[i] = stack_empty()
+            if !stack_is_empty(rem) { drops.push(rem) }
+            any = true
+        }
+    }
+    session.craft_out = stack_empty()
+    any
+}
+
+/// Applies one generic LMB/RMB/Drop/Clone interaction between `(slot_val, carried)` with `slot_cap` and rules.
+@budget(max_heap_allocs: 0)
+priv fn apply_slot_lr(
+    cur: AccessoryStack,
+    carried: AccessoryStack,
+    is_right: bool,
+    can_place_carried: bool,
+    can_take_cur: bool,
+    slot_cap_for_carried: u32,
+) -> (AccessoryStack, AccessoryStack, bool) {
+    let cur_empty: bool = stack_is_empty(cur)
+    let car_empty: bool = stack_is_empty(carried)
+    if cur_empty && car_empty {
+        return (cur, carried, false)
+    }
+    if !cur_empty && (stack_is_poisoned(cur) || stack_is_meta_unresolved(cur)) {
+        return (cur, carried, false)
+    }
+    if !car_empty && (stack_is_poisoned(carried) || stack_is_meta_unresolved(carried)) {
+        return (cur, carried, false)
+    }
+    if car_empty {
+        if !can_take_cur { return (cur, carried, false) }
+        if is_right {
+            // Split half rounded up onto cursor.
+            let take: u32 = (cur.count + 1u32) / 2u32
+            return (stack_with_count(cur, cur.count - take), stack_with_count(cur, take), true)
+        }
+        return (stack_empty(), cur, true)
+    }
+    // Cursor is non-empty.
+    if cur_empty {
+        if !can_place_carried || slot_cap_for_carried == 0u32 {
+            return (cur, carried, false)
+        }
+        let want: u32 = if is_right { 1u32 } else { carried.count }
+        let put: u32 = if want < slot_cap_for_carried { want } else { slot_cap_for_carried }
+        if put == 0u32 { return (cur, carried, false) }
+        return (stack_with_count(carried, put), stack_with_count(carried, carried.count - put), true)
+    }
+    // Both non-empty.
+    if stack_same_item_components(cur, carried) {
+        if !can_place_carried || cur.count >= slot_cap_for_carried {
+            return (cur, carried, false)
+        }
+        let space: u32 = slot_cap_for_carried - cur.count
+        let want: u32 = if is_right { 1u32 } else { carried.count }
+        let put: u32 = if want < space { want } else { space }
+        if put == 0u32 { return (cur, carried, false) }
+        return (stack_with_count(cur, cur.count + put), stack_with_count(carried, carried.count - put), true)
+    }
+    // Different items: swap only if entire carried stack fits in slot_cap AND cur can be taken.
+    if !can_place_carried || !can_take_cur || carried.count > slot_cap_for_carried {
+        return (cur, carried, false)
+    }
+    (carried, cur, true)
+}
+
+/// Applies one server-authoritative click on `AccessoriesScreen`.
+pub fn apply_menu_click(
+    mut session: MenuSession,
+    mut player_inv: [AccessoryStack],
+    mut holder: EntityHolder,
+    reg: SlotRegistry,
+    content_opts: ContentOptions,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    ctx: EngineCtx,
+    target: ClickTarget,
+    kind: ClickKind,
+) -> ClickOutcome {
+    if player_inv.len() < PLAYER_INV_SLOTS {
+        return click_outcome_none(.None)
+    }
+    let out: ClickOutcome = click_outcome_none(.None)
+
+    match target {
+        .Outside => {
+            if stack_is_empty(session.carried) || stack_is_poisoned(session.carried) || stack_is_meta_unresolved(session.carried) {
+                return out
+            }
+            if kind == .Left {
+                out.drops.push(session.carried)
+                session.carried = stack_empty()
+                out.changed = true
+            } else if kind == .Right {
+                out.drops.push(stack_with_count(session.carried, 1u32))
+                session.carried = stack_with_count(session.carried, session.carried.count - 1u32)
+                out.changed = true
+            }
+            return out
+        },
+        .CraftOutput => {
+            // Server-side vanilla 2x2 crafting recipe matching awaits `tomsstorage GAP-10`.
+            return out
+        },
+        .CraftInput { slot } => {
+            let si: u64 = slot.to_u64()
+            if si >= CRAFT_GRID_SLOTS { return out }
+            let cur: AccessoryStack = session.craft[si]
+            match kind {
+                .Left => {
+                    let cap: u32 = if stack_is_empty(session.carried) { 64u32 } else { item_cap(session.carried) }
+                    let (nc, ncar, ok) = apply_slot_lr(cur, session.carried, false, true, true, cap)
+                    if ok {
+                        session.craft[si] = nc
+                        session.carried = ncar
+                        out.changed = true
+                    }
+                },
+                .Right => {
+                    let cap: u32 = if stack_is_empty(session.carried) { 64u32 } else { item_cap(session.carried) }
+                    let (nc, ncar, ok) = apply_slot_lr(cur, session.carried, true, true, true, cap)
+                    if ok {
+                        session.craft[si] = nc
+                        session.carried = ncar
+                        out.changed = true
+                    }
+                },
+                .QuickMove => {
+                    if !stack_is_empty(cur) {
+                        let rem: AccessoryStack = insert_into_player_inv(mut player_inv, cur, false)
+                        if rem.count != cur.count {
+                            session.craft[si] = rem
+                            out.changed = true
+                            out.inv_changed = true
+                        }
+                    }
+                },
+                .HotbarSwap { bar_slot } => {
+                    if bar_slot <= 8u8 {
+                        let bi: u64 = bar_slot.to_u64()
+                        let hb: AccessoryStack = player_inv[bi]
+                        if !stack_is_poisoned(cur) && !stack_is_poisoned(hb)
+                            && !stack_is_meta_unresolved(cur) && !stack_is_meta_unresolved(hb)
+                            && (cur != hb)
+                        {
+                            session.craft[si] = hb
+                            player_inv[bi] = cur
+                            out.changed = true
+                            out.inv_changed = true
+                        }
+                    }
+                },
+                .Drop { full_stack } => {
+                    if !stack_is_empty(cur) && !stack_is_poisoned(cur) && !stack_is_meta_unresolved(cur) {
+                        let n: u32 = if full_stack { cur.count } else { 1u32 }
+                        out.drops.push(stack_with_count(cur, n))
+                        session.craft[si] = stack_with_count(cur, cur.count - n)
+                        out.changed = true
+                    }
+                },
+                .Clone => {
+                    if ctx.is_creative && stack_is_empty(session.carried) && !stack_is_empty(cur) && !stack_is_poisoned(cur) {
+                        session.carried = stack_with_count(cur, item_cap(cur))
+                        out.changed = true
+                    }
+                },
+                .PickupAllMatching => {
+                    if stack_is_empty(session.carried) {
+                        let (nc, ncar, ok) = apply_slot_lr(cur, session.carried, false, true, true, 64u32)
+                        if ok {
+                        session.craft[si] = nc
+                        session.carried = ncar
+                        out.changed = true
+                    }
+                    } else {
+                        let (chg, inv_chg) = gather_matching(mut session, mut player_inv)
+                        out.changed = chg
+                        out.inv_changed = inv_chg
+                    }
+                },
+            }
+            return out
+        },
+        .PlayerInv { slot } => {
+            return apply_player_inv_click(
+                mut session, mut player_inv, mut holder, reg, content_opts, vt, comps, ctx, slot, kind,
+            )
+        },
+        .Accessory { slot_hash, index, cosmetic } => {
+            return apply_accessory_click(
+                mut session, mut player_inv, mut holder, reg, content_opts, vt, comps, ctx, slot_hash, index, cosmetic, kind,
+            )
+        },
+    }
+}
+
+priv fn gather_matching(mut session: MenuSession, mut player_inv: [AccessoryStack]) -> (bool, bool) {
+    let car: AccessoryStack = session.carried
+    if stack_is_empty(car) || stack_is_poisoned(car) || stack_is_meta_unresolved(car) {
+        return (false, false)
+    }
+    let cap: u32 = item_cap(car)
+    if car.count >= cap { return (false, false) }
+    let changed: bool = false
+    let inv_changed: bool = false
+    // Pass 1: partial stacks in craft + player inv 0..36; Pass 2: full stacks.
+    for pass in 0u64..2u64 {
+        for ci in 0u64..CRAFT_GRID_SLOTS {
+            if car.count >= cap { break }
+            let st: AccessoryStack = session.craft[ci]
+            if stack_same_item_components(st, car) && (pass == 1u64 || st.count < cap) {
+                let space: u32 = cap - car.count
+                let take: u32 = if st.count < space { st.count } else { space }
+                session.craft[ci] = stack_with_count(st, st.count - take)
+                car = stack_with_count(car, car.count + take)
+                changed = true
+            }
+        }
+        for i in 0u64..36u64 {
+            if car.count >= cap { break }
+            let st: AccessoryStack = player_inv[i]
+            if stack_same_item_components(st, car) && (pass == 1u64 || st.count < cap) {
+                let space: u32 = cap - car.count
+                let take: u32 = if st.count < space { st.count } else { space }
+                player_inv[i] = stack_with_count(st, st.count - take)
+                car = stack_with_count(car, car.count + take)
+                changed = true
+                inv_changed = true
+            }
+        }
+    }
+    session.carried = car
+    (changed, inv_changed)
+}
+
+priv fn apply_player_inv_click(
+    mut session: MenuSession,
+    mut player_inv: [AccessoryStack],
+    mut holder: EntityHolder,
+    reg: SlotRegistry,
+    content_opts: ContentOptions,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    ctx: EngineCtx,
+    slot: u16,
+    kind: ClickKind,
+) -> ClickOutcome {
+    let si: u64 = slot.to_u64()
+    if si >= PLAYER_INV_SLOTS {
+        return click_outcome_none(.None)
+    }
+    let is_armor: bool = slot >= INV_SLOT_FEET && slot <= INV_SLOT_HEAD
+    let cur: AccessoryStack = player_inv[si]
+    let can_take: bool = if is_armor {
+        validate_slot_unequip(cur, ctx.is_creative, false, vt).state == .Valid
+    } else {
+        !stack_is_poisoned(cur) && !stack_is_meta_unresolved(cur)
+    }
+    let can_place_car: bool = if stack_is_empty(session.carried) {
+        true
+    } else if is_armor {
+        can_place_vanilla_armor(slot, session.carried)
+    } else {
+        !stack_is_poisoned(session.carried) && !stack_is_meta_unresolved(session.carried)
+    }
+    let cap_car: u32 = if is_armor {
+        1u32
+    } else if stack_is_empty(session.carried) {
+        64u32
+    } else {
+        item_cap(session.carried)
+    }
+
+    let out: ClickOutcome = click_outcome_none(.None)
+    match kind {
+        .Left => {
+            let (nc, ncar, ok) = apply_slot_lr(cur, session.carried, false, can_place_car, can_take, cap_car)
+            if ok {
+                player_inv[si] = nc
+                session.carried = ncar
+                out.changed = true
+                out.inv_changed = true
+            } else if is_armor && !can_take {
+                out.reason = .CurseBound
+            }
+        },
+        .Right => {
+            let (nc, ncar, ok) = apply_slot_lr(cur, session.carried, true, can_place_car, can_take, cap_car)
+            if ok {
+                player_inv[si] = nc
+                session.carried = ncar
+                out.changed = true
+                out.inv_changed = true
+            } else if is_armor && !can_take {
+                out.reason = .CurseBound
+            }
+        },
+        .QuickMove => {
+            if stack_is_empty(cur) || !can_take {
+                if is_armor && !can_take { out.reason = .CurseBound }
+                return out
+            }
+            if is_armor || slot == INV_SLOT_OFFHAND {
+                let rem: AccessoryStack = insert_into_player_inv(mut player_inv, cur, false)
+                if rem.count != cur.count {
+                    player_inv[si] = rem
+                    out.changed = true
+                    out.inv_changed = true
+                }
+                return out
+            }
+            // From hotbar/main (0..35):
+            // 1. Try vanilla armor slot (when viewing self and not in cosmetic mode) if empty.
+            let rem: AccessoryStack = cur
+            if ctx.is_self && !ctx.prefer_cosmetic {
+                let armor_dst: Option<u16> = if rem.equip_slot == marrow.ITEM_EQUIP_HEAD { .Some(INV_SLOT_HEAD) }
+                    else if rem.equip_slot == marrow.ITEM_EQUIP_CHEST { .Some(INV_SLOT_CHEST) }
+                    else if rem.equip_slot == marrow.ITEM_EQUIP_LEGS { .Some(INV_SLOT_LEGS) }
+                    else if rem.equip_slot == marrow.ITEM_EQUIP_FEET { .Some(INV_SLOT_FEET) }
+                    else { .None }
+                if armor_dst is .Some(ad) {
+                    if stack_is_empty(player_inv[ad.to_u64()]) {
+                        player_inv[ad.to_u64()] = stack_with_count(rem, 1u32)
+                        rem = stack_with_count(rem, rem.count - 1u32)
+                        out.inv_changed = true
+                        out.changed = true
+                    }
+                }
+            }
+            // 2. Try matching accessory (or cosmetic when prefer_cosmetic) slot on target holder.
+            if !stack_is_empty(rem) && ctx.can_modify {
+                let (after_acc, eq_any, snd) = quick_move_into_holder(
+                    mut holder, reg, content_opts, vt, comps, ctx, rem, ctx.prefer_cosmetic,
+                )
+                if eq_any {
+                    rem = after_acc
+                    out.changed = true
+                    out.holder_changed = true
+                    out.inv_changed = true
+                    out.play_equip_sound = true
+                    out.equipped_sound_hash = snd
+                }
+            }
+            // 3. If nothing moved yet, move between main (9..35) and hotbar (0..8).
+            if !out.changed && !stack_is_empty(rem) {
+                let moved_rem: AccessoryStack = if si < 9u64 {
+                    insert_into_range(mut player_inv, 9u64, 36u64, rem)
+                } else {
+                    insert_into_range(mut player_inv, 0u64, 9u64, rem)
+                }
+                if moved_rem.count != rem.count {
+                    rem = moved_rem
+                    out.changed = true
+                    out.inv_changed = true
+                }
+            }
+            if out.changed {
+                player_inv[si] = rem
+            }
+        },
+        .HotbarSwap { bar_slot } => {
+            if bar_slot > 8u8 || bar_slot.to_u64() == si { return out }
+            let bi: u64 = bar_slot.to_u64()
+            let hb: AccessoryStack = player_inv[bi]
+            if !can_take || stack_is_poisoned(hb) || stack_is_meta_unresolved(hb) {
+                if is_armor && !can_take { out.reason = .CurseBound }
+                return out
+            }
+            if is_armor && !stack_is_empty(hb) && (!can_place_vanilla_armor(slot, hb) || hb.count > 1u32) {
+                return out
+            }
+            if cur != hb {
+                player_inv[si] = hb
+                player_inv[bi] = cur
+                out.changed = true
+                out.inv_changed = true
+            }
+        },
+        .Drop { full_stack } => {
+            if stack_is_empty(cur) || !can_take {
+                if is_armor && !can_take { out.reason = .CurseBound }
+                return out
+            }
+            let n: u32 = if full_stack { cur.count } else { 1u32 }
+            out.drops.push(stack_with_count(cur, n))
+            player_inv[si] = stack_with_count(cur, cur.count - n)
+            out.changed = true
+            out.inv_changed = true
+        },
+        .Clone => {
+            if ctx.is_creative && stack_is_empty(session.carried) && !stack_is_empty(cur) && !stack_is_poisoned(cur) {
+                session.carried = stack_with_count(cur, item_cap(cur))
+                out.changed = true
+            }
+        },
+        .PickupAllMatching => {
+            // Playbook rule 9: never swallow a rapid (<250ms) merge-then-pickup when cursor is empty!
+            if stack_is_empty(session.carried) {
+                let (nc, ncar, ok) = apply_slot_lr(cur, session.carried, false, can_place_car, can_take, cap_car)
+                if ok {
+                    player_inv[si] = nc
+                    session.carried = ncar
+                    out.changed = true
+                    out.inv_changed = true
+                }
+            } else {
+                let (chg, inv_chg) = gather_matching(mut session, mut player_inv)
+                if chg {
+                    out.changed = true
+                    out.inv_changed = inv_chg
+                } else {
+                    // Fallback to normal LMB if nothing to gather (e.g. rapid click swapping onto another slot).
+                    let (nc, ncar, ok) = apply_slot_lr(cur, session.carried, false, can_place_car, can_take, cap_car)
+                    if ok {
+                        player_inv[si] = nc
+                        session.carried = ncar
+                        out.changed = true
+                        out.inv_changed = true
+                    }
+                }
+            }
+        },
+    }
+    out
+}
+
+priv fn quick_move_into_holder(
+    mut holder: EntityHolder,
+    reg: SlotRegistry,
+    content_opts: ContentOptions,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    ctx: EngineCtx,
+    incoming: AccessoryStack,
+    cosmetic: bool,
+) -> (AccessoryStack, bool, u64) {
+    let rem: AccessoryStack = incoming
+    let moved: bool = false
+    let snd: u64 = 0u64
+    let max_in_slot: u32 = accessory_max_stack(vt, comps, rem)
+
+    // Pass 1: merge into existing matching stacks; Pass 2: fill empty valid slots.
+    for pass in 0u64..2u64 {
+        for ri in 0u64..reg.slots.len() {
+            if stack_is_empty(rem) { break }
+            let sh: u64 = reg.slots[ri].name_hash
+            let is_cos_armor: bool = is_cosmetic_armor_slot_hash(sh)
+            // Cosmetic armor slots only accept shift-click when in cosmetic mode.
+            if is_cos_armor && !cosmetic { continue }
+            let target_cos: bool = cosmetic || is_cos_armor
+            let .Some(ci) = holder_find_container(holder, sh) else { continue }
+            let tag_hit: bool = ctx_tag_hit(ctx, reg.slots[ri].tag_hash, rem.item_hash)
+            let vr: ActionResponse = validate_slot_insert_pure(
+                reg.slots[ri], rem, holder.entity_type_hash, content_opts, vt, comps, tag_hit,
+            )
+            if vr.state != .Valid { continue }
+            let n: u64 = holder.containers[ci].items.len()
+            for si in 0u64..n {
+                if stack_is_empty(rem) { break }
+                let cur: AccessoryStack = if target_cos {
+                    holder.containers[ci].cosmetics[si]
+                } else {
+                    holder.containers[ci].items[si]
+                }
+                if pass == 0u64 {
+                    if max_in_slot > 1u32 && stack_same_item_components(cur, rem) && cur.count < max_in_slot {
+                        let space: u32 = max_in_slot - cur.count
+                        let take: u32 = if rem.count < space { rem.count } else { space }
+                        let next: AccessoryStack = stack_with_count(cur, cur.count + take)
+                        if target_cos { holder.containers[ci].cosmetics[si] = next }
+                        else { holder.containers[ci].items[si] = next }
+                        rem = stack_with_count(rem, rem.count - take)
+                        moved = true
+                        snd = equip_sound_for(vt, next)
+                    }
+                } else if stack_is_empty(cur) {
+                    let take: u32 = if rem.count < max_in_slot { rem.count } else { max_in_slot }
+                    let next: AccessoryStack = stack_with_count(rem, take)
+                    if target_cos { holder.containers[ci].cosmetics[si] = next }
+                    else { holder.containers[ci].items[si] = next }
+                    rem = stack_with_count(rem, rem.count - take)
+                    moved = true
+                    snd = equip_sound_for(vt, next)
+                    // Only fill one empty slot per shift-click of a stack of max-1 accessories (matches vanilla/upstream).
+                    if max_in_slot == 1u32 {
+                        break
+                    }
+                }
+            }
+            if moved && max_in_slot == 1u32 { break }
+        }
+        if moved && max_in_slot == 1u32 { break }
+    }
+    if moved {
+        holder.rev += 1u64
+        holder.dirty = true
+    }
+    (rem, moved, snd)
+}
+
+priv fn apply_accessory_click(
+    mut session: MenuSession,
+    mut player_inv: [AccessoryStack],
+    mut holder: EntityHolder,
+    reg: SlotRegistry,
+    content_opts: ContentOptions,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    ctx: EngineCtx,
+    slot_hash: u64,
+    index: u32,
+    cosmetic: bool,
+    kind: ClickKind,
+) -> ClickOutcome {
+    if !ctx.can_modify {
+        return click_outcome_none(.EntityLocked)
+    }
+    let .Some(ri) = registry_find_slot(reg, slot_hash) else {
+        return click_outcome_none(.None)
+    }
+    let .Some(ci) = holder_find_container(holder, slot_hash) else {
+        return click_outcome_none(.None)
+    }
+    let si: u64 = index.to_u64()
+    if si >= holder.containers[ci].items.len() || si >= holder.containers[ci].cosmetics.len() {
+        return click_outcome_none(.None)
+    }
+    // Built-in `accessories_cosmetics:*` slots always store their override in `cosmetics[0]`.
+    let eff_cos: bool = cosmetic || is_cosmetic_armor_slot_hash(slot_hash)
+    let cur: AccessoryStack = if eff_cos {
+        holder.containers[ci].cosmetics[si]
+    } else {
+        holder.containers[ci].items[si]
+    }
+
+    let take_resp: ActionResponse = validate_slot_unequip(cur, ctx.is_creative, eff_cos, vt)
+    let can_take: bool = take_resp.state == .Valid
+
+    let place_resp: ActionResponse = if stack_is_empty(session.carried) {
+        ActionResponse { state: .Valid, reason: .None }
+    } else {
+        let tag_hit: bool = ctx_tag_hit(ctx, reg.slots[ri].tag_hash, session.carried.item_hash)
+        validate_slot_insert_pure(
+            reg.slots[ri], session.carried, holder.entity_type_hash, content_opts, vt, comps, tag_hit,
+        )
+    }
+    let can_place_car: bool = place_resp.state == .Valid
+    let cap_car: u32 = if stack_is_empty(session.carried) {
+        DEFAULT_ACCESSORY_MAX_STACK
+    } else {
+        accessory_max_stack(vt, comps, session.carried)
+    }
+
+    let out: ClickOutcome = click_outcome_none(.None)
+    let next_slot: AccessoryStack = cur
+    let slot_written: bool = false
+
+    match kind {
+        .Left => {
+            let (nc, ncar, ok) = apply_slot_lr(cur, session.carried, false, can_place_car, can_take, cap_car)
+            if ok {
+                next_slot = nc
+                session.carried = ncar
+                slot_written = true
+            } else if !can_place_car {
+                out.reason = place_resp.reason
+            } else if !can_take {
+                out.reason = take_resp.reason
+            }
+        },
+        .Right => {
+            let (nc, ncar, ok) = apply_slot_lr(cur, session.carried, true, can_place_car, can_take, cap_car)
+            if ok {
+                next_slot = nc
+                session.carried = ncar
+                slot_written = true
+            } else if !can_place_car {
+                out.reason = place_resp.reason
+            } else if !can_take {
+                out.reason = take_resp.reason
+            }
+        },
+        .QuickMove => {
+            if stack_is_empty(cur) { return out }
+            if !can_take {
+                out.reason = take_resp.reason
+                return out
+            }
+            let rem: AccessoryStack = insert_into_player_inv(mut player_inv, cur, false)
+            if rem.count != cur.count {
+                next_slot = rem
+                slot_written = true
+                out.inv_changed = true
+            }
+        },
+        .HotbarSwap { bar_slot } => {
+            if bar_slot > 8u8 { return out }
+            let bi: u64 = bar_slot.to_u64()
+            let hb: AccessoryStack = player_inv[bi]
+            if !can_take {
+                out.reason = take_resp.reason
+                return out
+            }
+            if !stack_is_empty(hb) {
+                let tag_hit: bool = ctx_tag_hit(ctx, reg.slots[ri].tag_hash, hb.item_hash)
+                let hr: ActionResponse = validate_slot_insert_pure(
+                    reg.slots[ri], hb, holder.entity_type_hash, content_opts, vt, comps, tag_hit,
+                )
+                if hr.state != .Valid {
+                    out.reason = hr.reason
+                    return out
+                }
+                let hb_cap: u32 = accessory_max_stack(vt, comps, hb)
+                if hb.count > hb_cap {
+                    // Only swap cleanly when the entire hotbar stack fits (or target slot is empty: split off `hb_cap`).
+                    if stack_is_empty(cur) {
+                        next_slot = stack_with_count(hb, hb_cap)
+                        player_inv[bi] = stack_with_count(hb, hb.count - hb_cap)
+                        slot_written = true
+                        out.inv_changed = true
+                    } else {
+                        return out
+                    }
+                } else if cur != hb {
+                    next_slot = hb
+                    player_inv[bi] = cur
+                    slot_written = true
+                    out.inv_changed = true
+                }
+            } else if !stack_is_empty(cur) {
+                next_slot = stack_empty()
+                player_inv[bi] = cur
+                slot_written = true
+                out.inv_changed = true
+            }
+        },
+        .Drop { full_stack } => {
+            if stack_is_empty(cur) { return out }
+            if !can_take {
+                out.reason = take_resp.reason
+                return out
+            }
+            let n: u32 = if full_stack { cur.count } else { 1u32 }
+            out.drops.push(stack_with_count(cur, n))
+            next_slot = stack_with_count(cur, cur.count - n)
+            slot_written = true
+        },
+        .Clone => {
+            if ctx.is_creative && stack_is_empty(session.carried) && !stack_is_empty(cur) && !stack_is_poisoned(cur) {
+                session.carried = stack_with_count(cur, item_cap(cur))
+                out.changed = true
+            }
+        },
+        .PickupAllMatching => {
+            // Treat rapid second click on an accessory slot as normal LMB so equip/unequip is never swallowed.
+            let (nc, ncar, ok) = apply_slot_lr(cur, session.carried, false, can_place_car, can_take, cap_car)
+            if ok {
+                next_slot = nc
+                session.carried = ncar
+                slot_written = true
+            }
+        },
+    }
+
+    if slot_written {
+        if eff_cos {
+            holder.containers[ci].cosmetics[si] = next_slot
+        } else {
+            holder.containers[ci].items[si] = next_slot
+        }
+        holder.rev += 1u64
+        holder.dirty = true
+        out.changed = true
+        out.holder_changed = true
+        if !stack_is_empty(next_slot) && !stack_same_item_components(cur, next_slot) {
+            out.play_equip_sound = true
+            out.equipped_sound_hash = equip_sound_for(vt, next_slot)
+        }
+    }
+    out
+}
+
+/// Applies a multi-slot drag-paint (`QuickCraft`) across `targets` (`drag_mode`: 1 even split, 2 single each, 3 creative clone).
+pub fn apply_quick_craft(
+    mut session: MenuSession,
+    mut player_inv: [AccessoryStack],
+    drag_mode: u8,
+    targets: [u16],
+    is_creative: bool,
+) -> ClickOutcome {
+    let out: ClickOutcome = click_outcome_none(.None)
+    let car: AccessoryStack = session.carried
+    if stack_is_empty(car) || stack_is_poisoned(car) || stack_is_meta_unresolved(car) {
+        return out
+    }
+    if drag_mode != 1u8 && drag_mode != 2u8 && drag_mode != 3u8 {
+        return out
+    }
+    if drag_mode == 3u8 && !is_creative {
+        return out
+    }
+    if targets.len() == 0u64 || targets.len() > 40u64 || player_inv.len() < 36u64 {
+        return out
+    }
+    let cap: u32 = item_cap(car)
+    // Deduplicate valid player main/hotbar slots (0..35) + craft slots (100..103).
+    let valid: Vec<u16> = []
+    for i in 0u64..targets.len() {
+        let t: u16 = targets[i]
+        let ok_range: bool = t < 36u16 || (t >= 100u16 && t < 104u16)
+        if !ok_range { continue }
+        let dup: bool = false
+        for j in 0u64..valid.len() {
+            if valid[j] == t {
+                dup = true
+                break
+            }
+        }
+        if dup { continue }
+        let cur: AccessoryStack = if t < 36u16 { player_inv[t.to_u64()] } else { session.craft[(t - 100u16).to_u64()] }
+        if stack_is_empty(cur) || (stack_same_item_components(cur, car) && cur.count < cap) {
+            valid.push(t)
+        }
+    }
+    if valid.is_empty() { return out }
+    let per_slot: u32 = if drag_mode == 1u8 {
+        car.count / valid.len().to_u32()
+    } else if drag_mode == 2u8 {
+        1u32
+    } else {
+        cap
+    }
+    if per_slot == 0u32 { return out }
+
+    for i in 0u64..valid.len() {
+        if drag_mode != 3u8 && stack_is_empty(car) { break }
+        let t: u16 = valid[i]
+        let cur: AccessoryStack = if t < 36u16 { player_inv[t.to_u64()] } else { session.craft[(t - 100u16).to_u64()] }
+        let space: u32 = cap - cur.count
+        let put: u32 = if per_slot < space { per_slot } else { space }
+        if drag_mode != 3u8 && put > car.count {
+            put = car.count
+        }
+        if put == 0u32 { continue }
+        let next: AccessoryStack = stack_with_count(car, cur.count + put)
+        if t < 36u16 {
+            player_inv[t.to_u64()] = next
+            out.inv_changed = true
+        } else {
+            session.craft[(t - 100u16).to_u64()] = next
+        }
+        if drag_mode != 3u8 {
+            car = stack_with_count(car, car.count - put)
+        }
+        out.changed = true
+    }
+    session.carried = car
+    out
+}
+
+/// Attempts right-click quick-equip from `hand_slot` (`0..8` or `40`) onto `holder`.
+/// Matches upstream `AccessoriesEventHandler.attemptEquipFromUse` and `attemptEquipOnEntity`.
+pub fn attempt_equip_from_use(
+    mut player_inv: [AccessoryStack],
+    hand_slot: u16,
+    is_sneaking: bool,
+    is_spectator: bool,
+    mut holder: EntityHolder,
+    reg: SlotRegistry,
+    content_opts: ContentOptions,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    ctx: EngineCtx,
+    equip_control: PlayerEquipControl,
+) -> ClickOutcome {
+    let out: ClickOutcome = click_outcome_none(.None)
+    if is_spectator || !ctx.can_modify || player_inv.len() < PLAYER_INV_SLOTS {
+        return out
+    }
+    let hi: u64 = hand_slot.to_u64()
+    if hi >= PLAYER_INV_SLOTS { return out }
+    let should_try: bool = match equip_control {
+        .MustCrouch => is_sneaking,
+        .MustNotCrouch => !is_sneaking,
+        .Disabled => false,
+    }
+    if !should_try { return out }
+
+    let hand: AccessoryStack = player_inv[hi]
+    if stack_is_empty(hand) || stack_is_poisoned(hand) || stack_is_meta_unresolved(hand) {
+        return out
+    }
+    if validator_find_spec(vt, hand.item_hash) is .Some(spec) {
+        if !spec.can_equip_from_use { return out }
+    }
+    let max_in_slot: u32 = accessory_max_stack(vt, comps, hand)
+
+    // Pass 1: first empty valid slot with `allow_equip_from_use`; Pass 2: first swappable valid slot.
+    let swap_ci: Option<u64> = .None
+    let swap_si: u64 = 0u64
+    for ri in 0u64..reg.slots.len() {
+        if !reg.slots[ri].props.allow_equip_from_use { continue }
+        let sh: u64 = reg.slots[ri].name_hash
+        if is_cosmetic_armor_slot_hash(sh) { continue }
+        let .Some(ci) = holder_find_container(holder, sh) else { continue }
+        let tag_hit: bool = ctx_tag_hit(ctx, reg.slots[ri].tag_hash, hand.item_hash)
+        let vr: ActionResponse = validate_slot_insert_pure(
+            reg.slots[ri], hand, holder.entity_type_hash, content_opts, vt, comps, tag_hit,
+        )
+        if vr.state != .Valid { continue }
+        for si in 0u64..holder.containers[ci].items.len() {
+            let cur: AccessoryStack = holder.containers[ci].items[si]
+            if stack_is_empty(cur) {
+                let take: u32 = if hand.count < max_in_slot { hand.count } else { max_in_slot }
+                holder.containers[ci].items[si] = stack_with_count(hand, take)
+                player_inv[hi] = stack_with_count(hand, hand.count - take)
+                holder.rev += 1u64
+                holder.dirty = true
+                out.changed = true
+                out.holder_changed = true
+                out.inv_changed = true
+                out.play_equip_sound = true
+                out.equipped_sound_hash = equip_sound_for(vt, hand)
+                return out
+            }
+            if swap_ci.is_none()
+                && !stack_same_item_components(cur, hand)
+                && validate_slot_unequip(cur, ctx.is_creative, false, vt).state == .Valid
+            {
+                swap_ci = .Some(ci)
+                swap_si = si
+            }
+        }
+    }
+
+    if swap_ci is .Some(ci) {
+        let old: AccessoryStack = holder.containers[ci].items[swap_si]
+        let take: u32 = if hand.count < max_in_slot { hand.count } else { max_in_slot }
+        let rem_hand: AccessoryStack = stack_with_count(hand, hand.count - take)
+        if stack_is_empty(rem_hand) {
+            holder.containers[ci].items[swap_si] = stack_with_count(hand, take)
+            player_inv[hi] = old
+        } else {
+            // Put swapped stack into inventory (overflow dropped, never voided).
+            holder.containers[ci].items[swap_si] = stack_with_count(hand, take)
+            player_inv[hi] = rem_hand
+            let leftover: AccessoryStack = insert_into_player_inv(mut player_inv, old, true)
+            if !stack_is_empty(leftover) {
+                out.drops.push(leftover)
+            }
+        }
+        holder.rev += 1u64
+        holder.dirty = true
+        out.changed = true
+        out.holder_changed = true
+        out.inv_changed = true
+        out.play_equip_sound = true
+        out.equipped_sound_hash = equip_sound_for(vt, hand)
+    }
+    out
+}
+
+/// Summary returned by `resolve_death_drops`.
+pub struct DeathDropResult {
+    /// Stacks to drop on the ground (or hand to a grave mod like `yigd`).
+    pub dropped: Vec<AccessoryStack>
+    /// Stacks destroyed by `DropRule.Destroy` or `Curse of Vanishing` (for conservation accounting).
+    pub destroyed: Vec<AccessoryStack>
+    /// Number of non-empty stacks kept equipped.
+    pub kept_stacks: u32
+}
+
+/// Resolves death drop rules across all primary and cosmetic stacks in `holder`.
+/// Matches upstream `AccessoriesEventHandler.onDeath` and `dropStack`.
+pub fn resolve_death_drops(
+    mut holder: EntityHolder,
+    reg: SlotRegistry,
+    vt: ValidatorTable,
+    mut comps: ComponentStore,
+    keep_inventory: bool,
+    keep_accessory_inventory: bool,
+) -> DeathDropResult {
+    let keep_inv: bool = keep_inventory || keep_accessory_inventory
+    let res: DeathDropResult = DeathDropResult {
+        dropped: []
+        destroyed: []
+        kept_stacks: 0u32
+    }
+    let mutated: bool = false
+
+    for ci in 0u64..holder.containers.len() {
+        let slot_rule: DropRule = match registry_find_slot(reg, holder.containers[ci].slot_hash) {
+            .Some(ri) => reg.slots[ri].drop_rule,
+            .None => .Default,
+        }
+        let n: u64 = holder.containers[ci].items.len()
+        for si in 0u64..n {
+            // Primary stack
+            let st: AccessoryStack = holder.containers[ci].items[si]
+            if !stack_is_empty(st) {
+                let (next_st, act) = resolve_one_death_stack(st, slot_rule, vt, mut comps, keep_inv, mut res.destroyed)
+                if act == 0u8 {
+                    // Keep: clear prev_items so respawn re-applies attributes and onEquip.
+                    if si < holder.containers[ci].prev_items.len() {
+                        holder.containers[ci].prev_items[si] = stack_empty()
+                    }
+                    res.kept_stacks += 1u32
+                } else if act == 1u8 {
+                    holder.containers[ci].items[si] = next_st
+                    res.dropped.push(st)
+                    mutated = true
+                } else {
+                    holder.containers[ci].items[si] = next_st
+                    res.destroyed.push(st)
+                    mutated = true
+                }
+            }
+            // Cosmetic stack
+            if si < holder.containers[ci].cosmetics.len() {
+                let cs: AccessoryStack = holder.containers[ci].cosmetics[si]
+                if !stack_is_empty(cs) {
+                    let (next_cs, act) = resolve_one_death_stack(cs, slot_rule, vt, mut comps, keep_inv, mut res.destroyed)
+                    if act == 0u8 {
+                        res.kept_stacks += 1u32
+                    } else if act == 1u8 {
+                        holder.containers[ci].cosmetics[si] = next_cs
+                        res.dropped.push(cs)
+                        mutated = true
+                    } else {
+                        holder.containers[ci].cosmetics[si] = next_cs
+                        res.destroyed.push(cs)
+                        mutated = true
+                    }
+                }
+            }
+        }
+    }
+    if mutated {
+        holder.rev += 1u64
+        holder.dirty = true
+    }
+    res
+}
+
+/// Returns `(replacement_slot_stack, action)` where `0 = keep`, `1 = drop`, `2 = destroy`.
+priv fn resolve_one_death_stack(
+    st: AccessoryStack,
+    slot_rule: DropRule,
+    vt: ValidatorTable,
+    mut comps: ComponentStore,
+    keep_inv: bool,
+    mut destroyed_inner: Vec<AccessoryStack>,
+) -> (AccessoryStack, u8) {
+    // Never silently drop/void a prior-session unresolved-meta stack.
+    if stack_is_meta_unresolved(st) {
+        return (st, 0u8)
+    }
+    let rule: DropRule = slot_rule
+    if rule == .Default {
+        if validator_find_spec(vt, st.item_hash) is .Some(spec) {
+            rule = spec.drop_rule
+        }
+    }
+    // Check nested accessories for Curse of Vanishing / Destroy (matching upstream `AccessoryNest`).
+    if st.comp_id != 0u32 && !keep_inv {
+        if component_store_find(comps, st.comp_id) is .Some(ci) {
+            for ni in 0u64..comps.entries[ci].nested.len() {
+                let inner: AccessoryStack = comps.entries[ci].nested[ni]
+                if !stack_is_empty(inner) {
+                    let irule: DropRule = match validator_find_spec(vt, inner.item_hash) {
+                        .Some(sp) => sp.drop_rule,
+                        .None => .Default,
+                    }
+                    if irule == .Destroy || (irule == .Default && stack_has_vanishing_curse(inner)) {
+                        destroyed_inner.push(inner)
+                        comps.entries[ci].nested[ni] = stack_empty()
+                    }
+                }
+            }
+        }
+    }
+    match rule {
+        .Destroy => (stack_empty(), 2u8),
+        .Keep => (st, 0u8),
+        .Drop => (stack_empty(), 1u8),
+        .Default => {
+            if keep_inv {
+                (st, 0u8)
+            } else if stack_has_vanishing_curse(st) {
+                (stack_empty(), 2u8)
+            } else {
+                (stack_empty(), 1u8)
+            }
+        },
+    }
+}
+
+/// Revalidates all equipped primary and cosmetic stacks in `holder` after a reload or config change.
+/// Ejects invalid stacks into `evicted` (never voiding them).
+pub fn revalidate_holder_pure(
+    mut holder: EntityHolder,
+    reg: SlotRegistry,
+    bound_slot_indices: [u64],
+    content_opts: ContentOptions,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    ctx: EngineCtx,
+    mut evicted: Vec<AccessoryStack>,
+) -> bool {
+    let changed: bool = holder_sync_to_slots(mut holder, reg, bound_slot_indices, mut evicted)
+    for ci in 0u64..holder.containers.len() {
+        let .Some(ri) = registry_find_slot(reg, holder.containers[ci].slot_hash) else { continue }
+        for si in 0u64..holder.containers[ci].items.len() {
+            let st: AccessoryStack = holder.containers[ci].items[si]
+            if !stack_is_empty(st) && !stack_is_meta_unresolved(st) {
+                let hit: bool = ctx_tag_hit(ctx, reg.slots[ri].tag_hash, st.item_hash)
+                if validate_slot_insert_pure(reg.slots[ri], st, holder.entity_type_hash, content_opts, vt, comps, hit).state != .Valid {
+                    evicted.push(st)
+                    holder.containers[ci].items[si] = stack_empty()
+                    changed = true
+                }
+            }
+            if si < holder.containers[ci].cosmetics.len() {
+                let cs: AccessoryStack = holder.containers[ci].cosmetics[si]
+                if !stack_is_empty(cs) && !stack_is_meta_unresolved(cs) {
+                    let hit: bool = ctx_tag_hit(ctx, reg.slots[ri].tag_hash, cs.item_hash)
+                    if validate_slot_insert_pure(reg.slots[ri], cs, holder.entity_type_hash, content_opts, vt, comps, hit).state != .Valid {
+                        evicted.push(cs)
+                        holder.containers[ci].cosmetics[si] = stack_empty()
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    if changed {
+        holder.rev += 1u64
+        holder.dirty = true
+    }
+    changed
+}

@@ -1,0 +1,782 @@
+namespace accessories
+
+// Per-slot `SlotContainer`, per-entity `EntityHolder`, `HolderStore`,
+// slot-size modifier math, change diffing, and extra-event queries.
+
+/// One slot-type container on a living entity (`AccessoriesContainerImpl`).
+pub struct SlotContainer {
+    /// Slot type name (e.g. `"ring"`).
+    pub slot_name: str
+    /// `xxh64(slot_name, 0)`.
+    pub slot_hash: u64
+    /// Base slot count from `SlotType.amount`.
+    pub base_size: u32
+    /// Whether resizing via modifiers is allowed (`ExtraSlotProps.allow_resizing`).
+    pub allow_resizing: bool
+    /// Primary equipped accessory stacks (`len == current size`).
+    pub items: Vec<AccessoryStack>
+    /// Matching cosmetic override stacks (`len == current size`).
+    pub cosmetics: Vec<AccessoryStack>
+    /// Previous-tick primary stacks for `onEquip`/`onUnequip` and attribute diffing.
+    pub prev_items: Vec<AccessoryStack>
+    /// Per-index render visibility toggles (`true` = visible, default).
+    pub render_visible: Vec<bool>
+    /// Active persistent and transient slot-count modifiers.
+    pub modifiers: Vec<SlotModifier>
+}
+
+/// Creates a new `SlotContainer` sized to `base_size` (clamped to `MAX_SLOTS_PER_TYPE`).
+pub fn slot_container_new(slot_name: str, base_size: u32, allow_resizing: bool) -> SlotContainer {
+    let sz: u32 = if base_size > MAX_SLOTS_PER_TYPE { MAX_SLOTS_PER_TYPE } else { base_size }
+    let n: u64 = sz.to_u64()
+    SlotContainer {
+        slot_name: slot_name.clone()
+        slot_hash: prim.id_hash_full(slot_name)
+        base_size: sz
+        allow_resizing: allow_resizing
+        items: Vec.filled<AccessoryStack>(n, stack_empty())
+        cosmetics: Vec.filled<AccessoryStack>(n, stack_empty())
+        prev_items: Vec.filled<AccessoryStack>(n, stack_empty())
+        render_visible: Vec.filled<bool>(n, true)
+        modifiers: []
+    }
+}
+
+/// Clones a `SlotContainer`.
+pub fn slot_container_clone(c: SlotContainer) -> SlotContainer {
+    let n: u64 = c.items.len()
+    let items: Vec<AccessoryStack> = Vec.with_capacity<AccessoryStack>(n)
+    let cosm: Vec<AccessoryStack> = Vec.with_capacity<AccessoryStack>(n)
+    let prev: Vec<AccessoryStack> = Vec.with_capacity<AccessoryStack>(n)
+    let vis: Vec<bool> = Vec.with_capacity<bool>(n)
+    for i in 0u64..n {
+        items.push(c.items[i])
+        cosm.push(if i < c.cosmetics.len() { c.cosmetics[i] } else { stack_empty() })
+        prev.push(if i < c.prev_items.len() { c.prev_items[i] } else { stack_empty() })
+        vis.push(if i < c.render_visible.len() { c.render_visible[i] } else { true })
+    }
+    let mods: Vec<SlotModifier> = Vec.with_capacity<SlotModifier>(c.modifiers.len())
+    for i in 0u64..c.modifiers.len() {
+        mods.push(slot_modifier_clone(c.modifiers[i]))
+    }
+    SlotContainer {
+        slot_name: c.slot_name.clone()
+        slot_hash: c.slot_hash
+        base_size: c.base_size
+        allow_resizing: c.allow_resizing
+        items: move items
+        cosmetics: move cosm
+        prev_items: move prev
+        render_visible: move vis
+        modifiers: move mods
+    }
+}
+
+/// Computes the effective slot count for `c` matching upstream `AccessoriesContainerImpl.update()`.
+/// Rejects non-finite values and clamps to `0..=MAX_SLOTS_PER_TYPE`.
+@budget(max_heap_allocs: 0)
+pub fn container_compute_size(c: SlotContainer) -> u32 {
+    let orig_base: f64 = c.base_size.to_f64()
+    if !c.allow_resizing {
+        return if c.base_size > MAX_SLOTS_PER_TYPE { MAX_SLOTS_PER_TYPE } else { c.base_size }
+    }
+    let base: f64 = orig_base
+    let i: u64 = 0u64
+    while i < c.modifiers.len() {
+        if c.modifiers[i].op == .AddValue && std.f64.is_finite(c.modifiers[i].amount) {
+            base = base + c.modifiers[i].amount
+        }
+        i += 1u64
+    }
+    let size: f64 = base
+    i = 0u64
+    while i < c.modifiers.len() {
+        if c.modifiers[i].op == .AddMultipliedBase && std.f64.is_finite(c.modifiers[i].amount) {
+            size = size + (orig_base * c.modifiers[i].amount)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < c.modifiers.len() {
+        if c.modifiers[i].op == .AddMultipliedTotal && std.f64.is_finite(c.modifiers[i].amount) {
+            // Matches upstream `AccessoriesContainerImpl.update()` (`size *= modifier.amount()`).
+            size = size * c.modifiers[i].amount
+        }
+        i += 1u64
+    }
+    if !std.f64.is_finite(size) || size <= 0.0f64 {
+        return 0u32
+    }
+    let rounded: f64 = std.f64.floor(size + 0.5f64)
+    if rounded >= MAX_SLOTS_PER_TYPE.to_f64() {
+        MAX_SLOTS_PER_TYPE
+    } else {
+        rounded.to_u32()
+    }
+}
+
+/// Resizes `c` to `container_compute_size(c)`, appending any evicted non-empty
+/// primary or cosmetic stacks into `evicted` so shrinking never voids items.
+pub fn container_recompute_size(mut c: SlotContainer, mut evicted: Vec<AccessoryStack>) -> bool {
+    let want: u64 = container_compute_size(c).to_u64()
+    let cur: u64 = c.items.len()
+    if want == cur
+        && c.cosmetics.len() == cur
+        && c.prev_items.len() == cur
+        && c.render_visible.len() == cur
+    {
+        return false
+    }
+    while c.items.len() > want {
+        if (try c.items.pop()) is .Ok { value } {
+            if !stack_is_empty(value) { evicted.push(value) }
+        }
+    }
+    while c.cosmetics.len() > want {
+        if (try c.cosmetics.pop()) is .Ok { value } {
+            if !stack_is_empty(value) { evicted.push(value) }
+        }
+    }
+    while c.prev_items.len() > want {
+        let _ = try c.prev_items.pop()
+    }
+    while c.render_visible.len() > want {
+        let _ = try c.render_visible.pop()
+    }
+    while c.items.len() < want { c.items.push(stack_empty()) }
+    while c.cosmetics.len() < want { c.cosmetics.push(stack_empty()) }
+    while c.prev_items.len() < want { c.prev_items.push(stack_empty()) }
+    while c.render_visible.len() < want { c.render_visible.push(true) }
+    true
+}
+
+/// Adds or replaces a slot modifier on `c` and recomputes size, pushing evicted stacks to `evicted`.
+/// Returns `false` if `id` is invalid, `amount` is non-finite, or `MAX_MODIFIERS_PER_SLOT` is reached.
+pub fn container_add_modifier(
+    mut c: SlotContainer,
+    id: str,
+    amount: f64,
+    op: AttrOp,
+    persistent: bool,
+    mut evicted: Vec<AccessoryStack>,
+) -> bool {
+    if !is_valid_id_str(id, 128u64) || !std.f64.is_finite(amount) {
+        return false
+    }
+    if amount < -1024.0f64 || amount > 1024.0f64 {
+        return false
+    }
+    let ih: u64 = prim.id_hash_full(id)
+    let found: Option<u64> = .None
+    for i in 0u64..c.modifiers.len() {
+        if c.modifiers[i].id_hash == ih {
+            found = .Some(i)
+            break
+        }
+    }
+    let m: SlotModifier = SlotModifier {
+        id: id.clone()
+        id_hash: ih
+        amount: amount
+        op: op
+        persistent: persistent
+    }
+    if found is .Some(idx) {
+        c.modifiers[idx] = move m
+    } else {
+        if c.modifiers.len() >= MAX_MODIFIERS_PER_SLOT {
+            return false
+        }
+        c.modifiers.push(move m)
+    }
+    let _ = container_recompute_size(mut c, mut evicted)
+    true
+}
+
+/// Removes modifier `id_hash` from `c`, returning `true` if it existed.
+pub fn container_remove_modifier(
+    mut c: SlotContainer,
+    id_hash: u64,
+    mut evicted: Vec<AccessoryStack>,
+) -> bool {
+    let i: u64 = 0u64
+    while i < c.modifiers.len() {
+        if c.modifiers[i].id_hash == id_hash {
+            let last: u64 = c.modifiers.len() - 1u64
+            if i != last {
+                c.modifiers[i] = slot_modifier_clone(c.modifiers[last])
+            }
+            let _ = try c.modifiers.pop()
+            let _ = container_recompute_size(mut c, mut evicted)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Finds a modifier's `amount` by `id_hash`.
+@budget(max_heap_allocs: 0)
+pub fn container_get_modifier(c: SlotContainer, id_hash: u64) -> Option<f64> {
+    let i: u64 = 0u64
+    while i < c.modifiers.len() {
+        if c.modifiers[i].id_hash == id_hash {
+            return .Some(c.modifiers[i].amount)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Clears all modifiers on `c` and recomputes size, pushing evicted stacks to `evicted`.
+pub fn container_clear_modifiers(mut c: SlotContainer, mut evicted: Vec<AccessoryStack>) {
+    c.modifiers.clear()
+    let _ = container_recompute_size(mut c, mut evicted)
+}
+
+/// Returns `true` when `c` has any non-empty primary or cosmetic stack.
+@budget(max_heap_allocs: 0)
+pub fn container_has_any_item(c: SlotContainer) -> bool {
+    let i: u64 = 0u64
+    while i < c.items.len() {
+        if !stack_is_empty(c.items[i]) { return true }
+        if i < c.cosmetics.len() && !stack_is_empty(c.cosmetics[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the stack that should be visually rendered for `(c, index)` (respecting visibility & cosmetic override).
+@budget(max_heap_allocs: 0)
+pub fn container_rendered_stack(c: SlotContainer, index: u64, show_cosmetics: bool) -> AccessoryStack {
+    if index >= c.items.len() { return stack_empty() }
+    if index < c.render_visible.len() && !c.render_visible[index] {
+        return stack_empty()
+    }
+    if show_cosmetics && index < c.cosmetics.len() && !stack_is_empty(c.cosmetics[index]) {
+        return c.cosmetics[index]
+    }
+    c.items[index]
+}
+
+/// Returns whether slot `index` is set to render (`true` by default).
+@budget(max_heap_allocs: 0)
+pub fn container_should_render(c: SlotContainer, index: u64) -> bool {
+    if index >= c.render_visible.len() { true } else { c.render_visible[index] }
+}
+
+/// Per-entity accessory capability and option state (`AccessoriesHolderImpl`).
+pub struct EntityHolder {
+    /// Persistent 128-bit UUID of the owning player or living entity.
+    pub uuid: Uuid128
+    /// `xxh64("ns:path", 0)` of the entity type (e.g. `"minecraft:player"`).
+    pub entity_type_hash: u64
+    /// All slot containers owned by this entity.
+    pub containers: Vec<SlotContainer>
+    /// Per-player screen/equip preferences (meaningful for players).
+    pub options: PlayerOptions
+    /// Monotonic revision bumped on every mutation.
+    pub rev: u64
+    /// `true` when unsaved changes exist for `.msav`.
+    pub dirty: bool
+    /// Session-only: `true` if the entity was observed dead on the previous tick (prevents double-drop).
+    pub was_dead: bool
+    /// Session-only: last observed dimension ID (for resync on dimension change).
+    pub last_dim: i32
+    /// Session-only: whether `last_dim` has been initialized.
+    pub has_last_dim: bool
+    /// Session-only: `true` if this holder failed to decode from `.msav` (never overwrite corrupt blob!).
+    pub load_failed: bool
+}
+
+/// Creates a new `EntityHolder` for `(uuid, entity_type_hash)`.
+pub fn entity_holder_new(uuid: Uuid128, entity_type_hash: u64) -> EntityHolder {
+    EntityHolder {
+        uuid: uuid
+        entity_type_hash: entity_type_hash
+        containers: []
+        options: player_options_default()
+        rev: 1u64
+        dirty: false
+        was_dead: false
+        last_dim: 0i32
+        has_last_dim: false
+        load_failed: false
+    }
+}
+
+/// Clones an `EntityHolder`.
+pub fn entity_holder_clone(h: EntityHolder) -> EntityHolder {
+    let cs: Vec<SlotContainer> = Vec.with_capacity<SlotContainer>(h.containers.len())
+    for i in 0u64..h.containers.len() {
+        cs.push(slot_container_clone(h.containers[i]))
+    }
+    EntityHolder {
+        uuid: h.uuid
+        entity_type_hash: h.entity_type_hash
+        containers: move cs
+        options: player_options_clone(h.options)
+        rev: h.rev
+        dirty: h.dirty
+        was_dead: h.was_dead
+        last_dim: h.last_dim
+        has_last_dim: h.has_last_dim
+        load_failed: h.load_failed
+    }
+}
+
+/// Finds a container index in `h` by `slot_hash`.
+@budget(max_heap_allocs: 0)
+pub fn holder_find_container(h: EntityHolder, slot_hash: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < h.containers.len() {
+        if h.containers[i].slot_hash == slot_hash {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Ensures `h` has containers for every `SlotType` in `bound_slot_indices`, updating
+/// `base_size` and `allow_resizing`, and evicting overflow or removed-slot stacks into `evicted`.
+pub fn holder_sync_to_slots(
+    mut h: EntityHolder,
+    reg: SlotRegistry,
+    bound_slot_indices: [u64],
+    mut evicted: Vec<AccessoryStack>,
+) -> bool {
+    let changed: bool = false
+    // Ensure bound containers exist and match base_size/allow_resizing.
+    for bi in 0u64..bound_slot_indices.len() {
+        let ri: u64 = bound_slot_indices[bi]
+        if ri >= reg.slots.len() { continue }
+        let sh: u64 = reg.slots[ri].name_hash
+        let amt: u32 = reg.slots[ri].amount
+        let ar: bool = reg.slots[ri].props.allow_resizing
+        if holder_find_container(h, sh) is .Some(ci) {
+            if h.containers[ci].base_size != amt || h.containers[ci].allow_resizing != ar {
+                h.containers[ci].base_size = amt
+                h.containers[ci].allow_resizing = ar
+                let _ = container_recompute_size(mut h.containers[ci], mut evicted)
+                changed = true
+            }
+        } else {
+            h.containers.push(slot_container_new(reg.slots[ri].name, amt, ar))
+            changed = true
+        }
+    }
+    // Evict items from containers that are no longer bound to this entity.
+    let ci: u64 = 0u64
+    while ci < h.containers.len() {
+        let sh: u64 = h.containers[ci].slot_hash
+        let still_bound: bool = false
+        for bi in 0u64..bound_slot_indices.len() {
+            let ri: u64 = bound_slot_indices[bi]
+            if ri < reg.slots.len() && reg.slots[ri].name_hash == sh {
+                still_bound = true
+                break
+            }
+        }
+        if !still_bound {
+            for si in 0u64..h.containers[ci].items.len() {
+                let st: AccessoryStack = h.containers[ci].items[si]
+                if !stack_is_empty(st) {
+                    evicted.push(st)
+                    h.containers[ci].items[si] = stack_empty()
+                    changed = true
+                }
+                if si < h.containers[ci].cosmetics.len() {
+                    let cs: AccessoryStack = h.containers[ci].cosmetics[si]
+                    if !stack_is_empty(cs) {
+                        evicted.push(cs)
+                        h.containers[ci].cosmetics[si] = stack_empty()
+                        changed = true
+                    }
+                }
+            }
+        }
+        ci += 1u64
+    }
+    if changed {
+        h.rev += 1u64
+        h.dirty = true
+    }
+    changed
+}
+
+/// Clears all equipped primary and cosmetic stacks (used by Creative `NukeAccessories`).
+/// When `clear_modifiers` is true, also clears all slot-count modifiers.
+pub fn holder_reset(mut h: EntityHolder, clear_modifiers: bool) -> u32 {
+    let cleared: u32 = 0u32
+    let discard: Vec<AccessoryStack> = []
+    for ci in 0u64..h.containers.len() {
+        for si in 0u64..h.containers[ci].items.len() {
+            if !stack_is_empty(h.containers[ci].items[si]) {
+                h.containers[ci].items[si] = stack_empty()
+                cleared += 1u32
+            }
+            if si < h.containers[ci].cosmetics.len() && !stack_is_empty(h.containers[ci].cosmetics[si]) {
+                h.containers[ci].cosmetics[si] = stack_empty()
+                cleared += 1u32
+            }
+        }
+        if clear_modifiers {
+            container_clear_modifiers(mut h.containers[ci], mut discard)
+        }
+    }
+    if cleared > 0u32 || clear_modifiers {
+        h.rev += 1u64
+        h.dirty = true
+    }
+    cleared
+}
+
+/// Clears all slot-count modifiers across every container in `h`, collecting evicted stacks.
+pub fn holder_clear_all_modifiers(mut h: EntityHolder, mut evicted: Vec<AccessoryStack>) {
+    for ci in 0u64..h.containers.len() {
+        container_clear_modifiers(mut h.containers[ci], mut evicted)
+    }
+    h.rev += 1u64
+    h.dirty = true
+}
+
+/// Returns the cosmetic armor render override for `equip_slot` (`ArmorSlotTypes.getAlternativeStack`).
+/// Returns `.None` to keep vanilla armor rendering, `.Some(empty)` to hide, or `.Some(stack)` to override.
+@budget(max_heap_allocs: 0)
+pub fn holder_cosmetic_armor_override(
+    h: EntityHolder,
+    equip_slot: u8,
+    show_cosmetics: bool,
+) -> Option<AccessoryStack> {
+    let slot_hash: u64 = if equip_slot == marrow.ITEM_EQUIP_HEAD {
+        prim.id_hash_full(SLOT_COSMETIC_HEAD)
+    } else if equip_slot == marrow.ITEM_EQUIP_CHEST {
+        prim.id_hash_full(SLOT_COSMETIC_CHEST)
+    } else if equip_slot == marrow.ITEM_EQUIP_LEGS {
+        prim.id_hash_full(SLOT_COSMETIC_LEGS)
+    } else if equip_slot == marrow.ITEM_EQUIP_FEET {
+        prim.id_hash_full(SLOT_COSMETIC_FEET)
+    } else if equip_slot == marrow.ITEM_EQUIP_BODY {
+        prim.id_hash_full(SLOT_COSMETIC_ANIMAL_BODY)
+    } else if equip_slot == marrow.ITEM_EQUIP_SADDLE {
+        prim.id_hash_full(SLOT_COSMETIC_SADDLE)
+    } else {
+        return .None
+    }
+    let .Some(ci) = holder_find_container(h, slot_hash) else { return .None }
+    if h.containers[ci].items.len() == 0u64 { return .None }
+    if !container_should_render(h.containers[ci], 0u64) {
+        return .Some(stack_empty())
+    }
+    if show_cosmetics && h.containers[ci].cosmetics.len() > 0u64 {
+        let cs: AccessoryStack = h.containers[ci].cosmetics[0u64]
+        if !stack_is_empty(cs) {
+            return .Some(cs)
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `h` has at least one primary accessory matching `item_hash`.
+@budget(max_heap_allocs: 0)
+pub fn holder_is_equipped(h: EntityHolder, item_hash: u64) -> bool {
+    if item_hash == 0u64 { return false }
+    let ci: u64 = 0u64
+    while ci < h.containers.len() {
+        let si: u64 = 0u64
+        while si < h.containers[ci].items.len() {
+            if h.containers[ci].items[si].item_hash == item_hash && h.containers[ci].items[si].count > 0u32 {
+                return true
+            }
+            si += 1u64
+        }
+        ci += 1u64
+    }
+    false
+}
+
+/// One `onEquip`/`onUnequip` transition observed during `holder_diff_changes`.
+@derive(Copy, Eq)
+pub struct SlotChangeEvent {
+    /// Slot type hash.
+    pub slot_hash: u64
+    /// Zero-based slot index.
+    pub index: u32
+    /// Previous primary stack.
+    pub old_stack: AccessoryStack
+    /// New primary stack.
+    pub new_stack: AccessoryStack
+}
+
+/// Diffs `items` against `prev_items` across `h`, updates `prev_items`, and appends changes to `out`.
+pub fn holder_diff_changes(mut h: EntityHolder, mut out: Vec<SlotChangeEvent>) {
+    for ci in 0u64..h.containers.len() {
+        let sh: u64 = h.containers[ci].slot_hash
+        let n: u64 = h.containers[ci].items.len()
+        while h.containers[ci].prev_items.len() < n {
+            h.containers[ci].prev_items.push(stack_empty())
+        }
+        for si in 0u64..n {
+            let cur: AccessoryStack = h.containers[ci].items[si]
+            let prev: AccessoryStack = h.containers[ci].prev_items[si]
+            if cur != prev {
+                out.push(SlotChangeEvent {
+                    slot_hash: sh
+                    index: si.to_u32()
+                    old_stack: prev
+                    new_stack: cur
+                })
+                h.containers[ci].prev_items[si] = cur
+            }
+        }
+    }
+}
+
+/// Aggregated extra-event wearable traits for one `EntityHolder` (`ExtraEventHandler`).
+@derive(Copy, Eq)
+pub struct WearableTraits {
+    /// `PiglinNeutralInducer` / `#minecraft:piglin_safe_armor`.
+    pub piglin_neutral: TriState
+    /// `AllowWalkingOnSnow`.
+    pub walk_on_snow: TriState
+    /// `ShouldFreezeEntity` / `#minecraft:freeze_immune_wearables`.
+    pub can_freeze: TriState
+    /// `IsGazeDisguised` / `#minecraft:gaze_disguise_equipment`.
+    pub gaze_disguise: TriState
+    /// Total additive `FortuneAdjustment`.
+    pub fortune_bonus: i32
+    /// Total additive `LootingAdjustment`.
+    pub looting_bonus: i32
+    /// Whether an equipped non-broken glider exists.
+    pub has_glider: bool
+    /// Whether an equipped totem (`DEATH_PROTECTION`) exists.
+    pub has_totem: bool
+}
+
+/// Evaluates all `ExtraEventHandler` traits across `h`'s equipped primary stacks (zero-allocation).
+@budget(max_heap_allocs: 0)
+pub fn holder_evaluate_traits(h: EntityHolder, vt: ValidatorTable) -> WearableTraits {
+    let out: WearableTraits = WearableTraits {
+        piglin_neutral: .Default
+        walk_on_snow: .Default
+        can_freeze: .Default
+        gaze_disguise: .Default
+        fortune_bonus: 0i32
+        looting_bonus: 0i32
+        has_glider: false
+        has_totem: false
+    }
+    let ci: u64 = 0u64
+    while ci < h.containers.len() {
+        let si: u64 = 0u64
+        while si < h.containers[ci].items.len() {
+            let st: AccessoryStack = h.containers[ci].items[si]
+            if !stack_is_empty(st) {
+                if validator_find_spec(vt, st.item_hash) is .Some(spec) {
+                    if out.piglin_neutral == .Default && spec.piglin_neutral != .Default {
+                        out.piglin_neutral = spec.piglin_neutral
+                    }
+                    if out.walk_on_snow == .Default && spec.walk_on_snow != .Default {
+                        out.walk_on_snow = spec.walk_on_snow
+                    }
+                    if out.can_freeze == .Default && spec.can_freeze != .Default {
+                        out.can_freeze = spec.can_freeze
+                    }
+                    if out.gaze_disguise == .Default && spec.gaze_disguise != .Default {
+                        out.gaze_disguise = spec.gaze_disguise
+                    }
+                    out.fortune_bonus += spec.fortune_bonus.to_i32()
+                    out.looting_bonus += spec.looting_bonus.to_i32()
+                }
+                if out.piglin_neutral == .Default && (st.flags & STACK_FLAG_PIGLIN_SAFE) != 0u16 {
+                    out.piglin_neutral = .True
+                }
+                if out.can_freeze == .Default && (st.flags & STACK_FLAG_FREEZE_IMMUNE) != 0u16 {
+                    out.can_freeze = .False
+                }
+                if out.gaze_disguise == .Default && (st.flags & STACK_FLAG_GAZE_DISGUISE) != 0u16 {
+                    out.gaze_disguise = .True
+                }
+                if stack_is_glider(st) && (st.max_damage == 0u32 || st.damage + 1u32 < st.max_damage) {
+                    out.has_glider = true
+                }
+                if stack_is_totem(st) {
+                    out.has_totem = true
+                }
+            }
+            si += 1u64
+        }
+        ci += 1u64
+    }
+    out
+}
+
+/// Finds and consumes the first equipped totem (`DEATH_PROTECTION`), returning a 1-count copy.
+@budget(max_heap_allocs: 0)
+pub fn holder_consume_first_totem(mut h: EntityHolder) -> Option<AccessoryStack> {
+    let ci: u64 = 0u64
+    while ci < h.containers.len() {
+        let si: u64 = 0u64
+        while si < h.containers[ci].items.len() {
+            let st: AccessoryStack = h.containers[ci].items[si]
+            if !stack_is_empty(st) && stack_is_totem(st) {
+                let used: AccessoryStack = stack_with_count(st, 1u32)
+                h.containers[ci].items[si] = stack_with_count(st, st.count - 1u32)
+                h.rev += 1u64
+                h.dirty = true
+                return .Some(used)
+            }
+            si += 1u64
+        }
+        ci += 1u64
+    }
+    .None
+}
+
+/// One resolved attribute modifier collected from an equipped accessory (ready for `GAP-ACC-04`).
+pub struct ResolvedAttrMod {
+    /// Attribute identifier (e.g. `"minecraft:movement_speed"`).
+    pub attribute_id: str
+    /// Effective modifier identifier (suffixed with `/<slot>/<index>` when `is_stackable`).
+    pub modifier_id: str
+    /// Modifier amount.
+    pub amount: f64
+    /// Modifier operation.
+    pub op: AttrOp
+}
+
+/// Collects all active `accessories:attributes` modifiers across `h` (including nested accessories).
+pub fn holder_collect_attributes(h: EntityHolder, comps: ComponentStore) -> Vec<ResolvedAttrMod> {
+    let out: Vec<ResolvedAttrMod> = []
+    let h_any: u64 = prim.id_hash_full(SLOT_ANY)
+    for ci in 0u64..h.containers.len() {
+        let sh: u64 = h.containers[ci].slot_hash
+        let sname: str = h.containers[ci].slot_name
+        for si in 0u64..h.containers[ci].items.len() {
+            let st: AccessoryStack = h.containers[ci].items[si]
+            if !stack_is_empty(st) && st.comp_id != 0u32 {
+                collect_stack_attrs(st, sname, sh, si.to_u32(), h_any, comps, 0u32, mut out)
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_stack_attrs(
+    st: AccessoryStack,
+    sname: str,
+    sh: u64,
+    index: u32,
+    h_any: u64,
+    comps: ComponentStore,
+    depth: u32,
+    mut out: Vec<ResolvedAttrMod>,
+) {
+    if depth > MAX_NEST_DEPTH || out.len() >= 256u64 { return }
+    let .Some(ci) = component_store_find(comps, st.comp_id) else { return }
+    for ai in 0u64..comps.entries[ci].attributes.len() {
+        let ash: u64 = comps.entries[ci].attributes[ai].slot_hash
+        if ash == sh || ash == h_any {
+            let base_id: str = comps.entries[ci].attributes[ai].modifier_id
+            let eff_id: str = if comps.entries[ci].attributes[ai].is_stackable {
+                "$base_id/$sname/$index"
+            } else {
+                base_id.clone()
+            }
+            out.push(ResolvedAttrMod {
+                attribute_id: comps.entries[ci].attributes[ai].attribute_id.clone()
+                modifier_id: move eff_id
+                amount: comps.entries[ci].attributes[ai].amount
+                op: comps.entries[ci].attributes[ai].op
+            })
+        }
+    }
+    for ni in 0u64..comps.entries[ci].nested.len() {
+        let inner: AccessoryStack = comps.entries[ci].nested[ni]
+        if !stack_is_empty(inner) && inner.comp_id != 0u32 {
+            collect_stack_attrs(inner, sname, sh, index, h_any, comps, depth + 1u32, mut out)
+        }
+    }
+}
+
+/// Collects `accessories:mob_effects` due for application on `game_tick` (zero-alloc into caller's slice).
+@budget(max_heap_allocs: 0)
+pub fn holder_collect_due_effects(
+    h: EntityHolder,
+    comps: ComponentStore,
+    game_tick: u64,
+    mut out: [CompMobEffectEntry],
+) -> u64 {
+    let n: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < h.containers.len() {
+        let si: u64 = 0u64
+        while si < h.containers[ci].items.len() {
+            let st: AccessoryStack = h.containers[ci].items[si]
+            if !stack_is_empty(st) && st.comp_id != 0u32 {
+                if component_store_find(comps, st.comp_id) is .Some(ei) {
+                    let k: u64 = 0u64
+                    while k < comps.entries[ei].mob_effects.len() {
+                        let eff: CompMobEffectEntry = comps.entries[ei].mob_effects[k]
+                        let delay: u64 = if eff.apply_delay_ticks == 0u32 { 20u64 } else { eff.apply_delay_ticks.to_u64() }
+                        if (game_tick % delay) == 0u64 && n < out.len() {
+                            out[n] = eff
+                            n += 1u64
+                        }
+                        k += 1u64
+                    }
+                }
+            }
+            si += 1u64
+        }
+        ci += 1u64
+    }
+    n
+}
+
+/// Collection of `EntityHolder`s indexed by persistent `Uuid128`.
+pub struct HolderStore {
+    /// Stored entity holders (bounded by `MAX_ENTITY_HOLDERS`).
+    pub holders: Vec<EntityHolder>
+}
+
+/// Creates an empty `HolderStore`.
+pub fn holder_store_new() -> HolderStore {
+    HolderStore { holders: [] }
+}
+
+/// Finds a holder index by `uuid`.
+@budget(max_heap_allocs: 0)
+pub fn holder_store_find(store: HolderStore, uuid: Uuid128) -> Option<u64> {
+    if uuid_is_zero(uuid) { return .None }
+    let i: u64 = 0u64
+    while i < store.holders.len() {
+        if store.holders[i].uuid == uuid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the existing holder index for `uuid`, or creates a new one (`.None` if zero UUID or full).
+pub fn holder_store_get_or_create(
+    mut store: HolderStore,
+    uuid: Uuid128,
+    entity_type_hash: u64,
+) -> Option<u64> {
+    if uuid_is_zero(uuid) { return .None }
+    if holder_store_find(store, uuid) is .Some(idx) {
+        if entity_type_hash != 0u64 {
+            store.holders[idx].entity_type_hash = entity_type_hash
+        }
+        return .Some(idx)
+    }
+    if store.holders.len() >= MAX_ENTITY_HOLDERS {
+        return .None
+    }
+    let idx: u64 = store.holders.len()
+    store.holders.push(entity_holder_new(uuid, entity_type_hash))
+    .Some(idx)
+}

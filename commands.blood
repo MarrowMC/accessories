@@ -1,0 +1,304 @@
+namespace accessories
+
+// Complete parser for upstream `/accessories` commands (`AccessoriesCommands`
+// and `AccessoriesItemCommands`) plus client-side `/accessories config`.
+// Every server subcommand requires `CommandEvent.perm_level >= 2` (`LEVEL_GAMEMASTERS`).
+
+/// Toggleable vanilla-item feature in `/accessories feature <enable|disable> <feature>`.
+@derive(Copy, Eq)
+pub enum FeatureKind {
+    /// `contentOptions.allowBannerEquip`.
+    Banner
+    /// `contentOptions.allowGliderEquip`.
+    Glider
+    /// `contentOptions.allowTotemEquip`.
+    Totem
+}
+
+/// Dump target in `/accessories dump <slots|groups|entity_bindings>`.
+@derive(Copy, Eq)
+pub enum DumpKind {
+    /// Registered `SlotType`s.
+    Slots
+    /// Registered `SlotGroup`s.
+    Groups
+    /// Registered entity binding rules.
+    EntityBindings
+}
+
+/// Parsed client-side `/accessories` command.
+@derive(Copy, Eq)
+pub enum ClientCmd {
+    /// Not handled on the client (pass through to server or vanilla).
+    PassThrough
+    /// `/accessories config`: open the native `ConfigScreen`.
+    OpenConfig
+}
+
+/// Parsed server-side `/accessories` command.
+pub enum ServerCmd {
+    /// Not an `/accessories` command.
+    Ignore
+    /// `/accessories edit [entity]`
+    Edit { pub target: str }
+    /// `/accessories feature <enable|disable> <banner|glider|totem>`
+    Feature { pub enable: bool, pub feature: FeatureKind }
+    /// `/accessories dump <slots|groups|entity_bindings>`
+    Dump { pub kind: DumpKind }
+    /// `/accessories slot get <entity> <slot> [scale]`
+    SlotGet { pub target: str, pub slot: str, pub scale: f64 }
+    /// `/accessories slot modifier clear <entity> [slot]`
+    SlotModClear { pub target: str, pub slot: str }
+    /// `/accessories slot modifier <entity> <slot> <id> add <amount> <op> [is_persistent]`
+    SlotModAdd { pub target: str, pub slot: str, pub id: str, pub amount: f64, pub op: AttrOp, pub persistent: bool }
+    /// `/accessories slot modifier <entity> <slot> <id> remove`
+    SlotModRemove { pub target: str, pub slot: str, pub id: str }
+    /// `/accessories slot modifier <entity> <slot> <id> get [scale]`
+    SlotModGet { pub target: str, pub slot: str, pub id: str, pub scale: f64 }
+    /// `/accessories item replace entity <entity> <path> with <item> [count]`
+    ItemReplaceWith { pub target: str, pub path: str, pub item_id: str, pub count: u32 }
+    /// `/accessories item replace entity <entity> <path> from entity <src> <src_path>`
+    ItemReplaceFromEntity { pub target: str, pub path: str, pub src: str, pub src_path: str }
+    /// Valid upstream subcommand that cannot execute without a missing Marrow core primitive (fails closed cleanly).
+    BlockedOnCore { pub subcommand: str, pub gap_id: str }
+    /// Syntax error with concise usage text.
+    Usage { pub message: str }
+}
+
+priv fn tokenize_cmd(raw: str) -> Vec<str> {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 512u64 {
+        return []
+    }
+    let start: u64 = if trimmed.byte(0u64) == '/' { 1u64 } else { 0u64 }
+    let out: Vec<str> = []
+    let i: u64 = start
+    let n: u64 = trimmed.len()
+    while i < n && out.len() < 32u64 {
+        while i < n && (trimmed.byte(i) == ' ' || trimmed.byte(i) == '\t') {
+            i += 1u64
+        }
+        if i >= n { break }
+        let tok_start: u64 = i
+        while i < n && trimmed.byte(i) != ' ' && trimmed.byte(i) != '\t' {
+            i += 1u64
+        }
+        out.push(trimmed[tok_start..i].clone())
+    }
+    out
+}
+
+/// Parses a client-side command before it is sent to the server.
+pub fn parse_client_command(raw: str) -> ClientCmd {
+    let toks: Vec<str> = tokenize_cmd(raw)
+    if toks.len() == 2u64 && toks[0u64] == "accessories" && toks[1u64] == "config" {
+        return .OpenConfig
+    }
+    .PassThrough
+}
+
+priv fn parse_finite_f64(s: str) -> Option<f64> {
+    match (try std.num.parse_f64(s)) {
+        .Ok { value } => if std.f64.is_finite(value) { .Some(value) } else { .None },
+        .Err { error: _ } => .None,
+    }
+}
+
+priv fn parse_bool_tok(s: str) -> Option<bool> {
+    if s == "true" { .Some(true) }
+    else if s == "false" { .Some(false) }
+    else { .None }
+}
+
+/// Parses a server-side `/accessories ...` command string.
+pub fn parse_server_command(raw: str) -> ServerCmd {
+    let toks: Vec<str> = tokenize_cmd(raw)
+    if toks.is_empty() || toks[0u64] != "accessories" {
+        return .Ignore
+    }
+    if toks.len() < 2u64 {
+        return .Usage { message: "Usage: /accessories <edit|feature|dump|slot|item|enchant|components|rendering|config>" }
+    }
+    let sub: str = toks[1u64]
+    if sub == "edit" {
+        if toks.len() == 2u64 {
+            return .Edit { target: "" }
+        }
+        if toks.len() == 3u64 {
+            return .Edit { target: toks[2u64].clone() }
+        }
+        return .Usage { message: "Usage: /accessories edit [entity]" }
+    }
+    if sub == "feature" {
+        if toks.len() != 4u64 {
+            return .Usage { message: "Usage: /accessories feature <enable|disable> <banner|glider|totem>" }
+        }
+        let enable: bool = if toks[2u64] == "enable" { true }
+            else if toks[2u64] == "disable" { false }
+            else { return .Usage { message: "Expected 'enable' or 'disable'." } }
+        let feat: FeatureKind = if toks[3u64] == "banner" { .Banner }
+            else if toks[3u64] == "glider" { .Glider }
+            else if toks[3u64] == "totem" { .Totem }
+            else { return .Usage { message: "Unknown feature; expected banner, glider, or totem." } }
+        return .Feature { enable: enable, feature: feat }
+    }
+    if sub == "dump" {
+        if toks.len() != 3u64 {
+            return .Usage { message: "Usage: /accessories dump <slots|groups|entity_bindings>" }
+        }
+        if toks[2u64] == "slots" { return .Dump { kind: .Slots } }
+        if toks[2u64] == "groups" { return .Dump { kind: .Groups } }
+        if toks[2u64] == "entity_bindings" { return .Dump { kind: .EntityBindings } }
+        return .Usage { message: "Unknown dump target; expected slots, groups, or entity_bindings." }
+    }
+    if sub == "slot" {
+        return parse_slot_cmd(toks.view_of())
+    }
+    if sub == "item" {
+        return parse_item_cmd(toks.view_of())
+    }
+    if sub == "enchant" {
+        return .BlockedOnCore { subcommand: "enchant", gap_id: "GAP-ACC-08" }
+    }
+    if sub == "components" {
+        return .BlockedOnCore { subcommand: "components", gap_id: "GAP-ACC-08" }
+    }
+    if sub == "rendering" {
+        return .BlockedOnCore { subcommand: "rendering", gap_id: "GAP-ACC-03" }
+    }
+    .Usage { message: "Unknown /accessories subcommand: $sub" }
+}
+
+priv fn parse_slot_cmd(toks: [str]) -> ServerCmd {
+    if toks.len() < 3u64 {
+        return .Usage { message: "Usage: /accessories slot <get|modifier> ..." }
+    }
+    if toks[2u64] == "get" {
+        if toks.len() != 5u64 && toks.len() != 6u64 {
+            return .Usage { message: "Usage: /accessories slot get <entity> <slot> [scale]" }
+        }
+        let scale: f64 = if toks.len() == 6u64 {
+            let .Some(v) = parse_finite_f64(toks[5u64]) else {
+                return .Usage { message: "Invalid scale number." }
+            }
+            v
+        } else {
+            1.0f64
+        }
+        return .SlotGet { target: toks[3u64].clone(), slot: toks[4u64].clone(), scale: scale }
+    }
+    if toks[2u64] == "modifier" {
+        if toks.len() >= 5u64 && toks[3u64] == "clear" {
+            if toks.len() == 5u64 {
+                return .SlotModClear { target: toks[4u64].clone(), slot: "" }
+            }
+            if toks.len() == 6u64 {
+                return .SlotModClear { target: toks[4u64].clone(), slot: toks[5u64].clone() }
+            }
+            return .Usage { message: "Usage: /accessories slot modifier clear <entity> [slot]" }
+        }
+        if toks.len() < 7u64 {
+            return .Usage { message: "Usage: /accessories slot modifier <entity> <slot> <id> <add|remove|get> ..." }
+        }
+        let target: str = toks[3u64].clone()
+        let slot: str = toks[4u64].clone()
+        let id: str = toks[5u64].clone()
+        if !is_valid_id_str(id, 128u64) {
+            return .Usage { message: "Invalid modifier identifier." }
+        }
+        let action: str = toks[6u64]
+        if action == "add" {
+            if toks.len() != 9u64 && toks.len() != 10u64 {
+                return .Usage { message: "Usage: /accessories slot modifier <entity> <slot> <id> add <amount> <add_value|add_multiplied_base|add_multiplied_total> [is_persistent]" }
+            }
+            let .Some(amt) = parse_finite_f64(toks[7u64]) else {
+                return .Usage { message: "Invalid modifier amount." }
+            }
+            let .Some(op) = attr_op_parse(toks[8u64]) else {
+                return .Usage { message: "Invalid operation; expected add_value, add_multiplied_base, or add_multiplied_total." }
+            }
+            let persistent: bool = if toks.len() == 10u64 {
+                let .Some(pv) = parse_bool_tok(toks[9u64]) else {
+                    return .Usage { message: "Expected true or false for is_persistent." }
+                }
+                pv
+            } else {
+                true
+            }
+            return .SlotModAdd { target: move target, slot: move slot, id: move id, amount: amt, op: op, persistent: persistent }
+        }
+        if action == "remove" && toks.len() == 7u64 {
+            return .SlotModRemove { target: move target, slot: move slot, id: move id }
+        }
+        if action == "get" && (toks.len() == 7u64 || toks.len() == 8u64) {
+            let scale: f64 = if toks.len() == 8u64 {
+                let .Some(v) = parse_finite_f64(toks[7u64]) else {
+                    return .Usage { message: "Invalid scale number." }
+                }
+                v
+            } else {
+                1.0f64
+            }
+            return .SlotModGet { target: move target, slot: move slot, id: move id, scale: scale }
+        }
+        return .Usage { message: "Usage: /accessories slot modifier <entity> <slot> <id> <add|remove|get> ..." }
+    }
+    .Usage { message: "Usage: /accessories slot <get|modifier> ..." }
+}
+
+priv fn parse_item_cmd(toks: [str]) -> ServerCmd {
+    if toks.len() < 3u64 {
+        return .Usage { message: "Usage: /accessories item <replace|modify> ..." }
+    }
+    if toks[2u64] == "modify" {
+        return .BlockedOnCore { subcommand: "item modify", gap_id: "GAP-ACC-08" }
+    }
+    if toks[2u64] == "replace" && toks.len() >= 4u64 {
+        if toks[3u64] == "block" {
+            return .BlockedOnCore { subcommand: "item replace block", gap_id: "tomsstorage GAP-01" }
+        }
+        if toks[3u64] == "entity" && toks.len() >= 8u64 {
+            let target: str = toks[4u64].clone()
+            let path: str = toks[5u64].clone()
+            if toks[6u64] == "with" && (toks.len() == 8u64 || toks.len() == 9u64) {
+                let raw_item: str = toks[7u64]
+                if !is_valid_id_str(raw_item, 128u64) {
+                    return .Usage { message: "Invalid item identifier (component syntax requires GAP-ACC-08)." }
+                }
+                let item_id: str = if is_unique_slot_name(raw_item) { raw_item.clone() } else { "minecraft:$raw_item" }
+                let count: u32 = if toks.len() == 9u64 {
+                    let parsed_c: Option<u64> = try std.num.parse_u64(toks[8u64])
+                    match parsed_c {
+                        .Some(value) => {
+                            if value < 1u64 || value > 99u64 {
+                                return .Usage { message: "Count must be between 1 and 99." }
+                            }
+                            value.to_u32()
+                        },
+                        .None => return .Usage { message: "Invalid count." },
+                    }
+                } else {
+                    1u32
+                }
+                return .ItemReplaceWith { target: move target, path: move path, item_id: move item_id, count: count }
+            }
+            if toks[6u64] == "from" && toks.len() >= 10u64 {
+                if toks[7u64] == "block" {
+                    return .BlockedOnCore { subcommand: "item replace entity from block", gap_id: "tomsstorage GAP-01" }
+                }
+                if toks[7u64] == "entity" {
+                    if toks.len() == 10u64 {
+                        return .ItemReplaceFromEntity {
+                            target: move target
+                            path: move path
+                            src: toks[8u64].clone()
+                            src_path: toks[9u64].clone()
+                        }
+                    }
+                    return .BlockedOnCore { subcommand: "item replace ... <modifier>", gap_id: "GAP-ACC-08" }
+                }
+            }
+        }
+    }
+    .Usage { message: "Usage: /accessories item replace entity <entity> <slot/idx> <with <item> [count]|from entity <src> <slot/idx>>" }
+}

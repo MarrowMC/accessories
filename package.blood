@@ -1,0 +1,16 @@
+Package {
+    name: "accessories"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "prim", caps: [] },
+        Dep { name: "wire", caps: [] },
+        Dep { name: "save", caps: [] },
+        Dep { name: "content", caps: [] },
+        Dep { name: "resource", caps: [] },
+        Dep { name: "ai", caps: [] },
+        Dep { name: "theme", caps: [] },
+        Dep { name: "kit_vanilla", caps: [] },
+        Dep { name: "marrow", caps: [] }
+    ]
+}

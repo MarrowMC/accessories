@@ -1,0 +1,41 @@
+// Unofficial Marrow port of wisp-forest/accessories (1.4.3-beta, MIT).
+// Not made by, endorsed by, or affiliated with Wisp Forest or the upstream authors.
+Mod {
+    id: "accessories"
+    name: "Accessories (Unofficial Marrow Port)"
+    version: "0.0.1"
+    side: .Both
+    sdk: "^0.3.6"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["MarrowMC (unofficial port; original by Wisp Forest: blodhgarm, chyzman, Dr.Zeal)"]
+    repo: "https://github.com/MarrowMC/accessories"
+    provides: ["accessories.api.v1"]
+    exports: [
+        "accessories.API_SERVICE_ID",
+        "accessories.handle_api_call",
+        "accessories.encode_api_request",
+        "accessories.decode_api_response"
+    ]
+    caps: [.WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .ClientTick,
+        .ServerTick,
+        .Hud2d,
+        .Input,
+        .PlayerJoin,
+        .PlayerLeave,
+        .NetC2s,
+        .NetS2c,
+        .WorldLoad,
+        .WorldSave,
+        .ItemAction,
+        .ConfigReload,
+        .CommandExec,
+        .ClientCommand,
+        .ScreenMouse
+    ]
+    deps: []
+}

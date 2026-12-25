@@ -1,0 +1,590 @@
+namespace accessories
+
+// Checksummed, per-entity-UUID sharded `.msav` persistence built on
+// `save.encode_world_save_envelope` and `save.decode_world_save_with_fallback`.
+//
+// Each entity holder is saved under its own deterministic primary and backup
+// blob key so large multiplayer worlds never exceed the 64 KiB single-blob
+// vtable reply cap (`BMOD_MAX_RESP_BYTES - 12`). Session-only UI state (open
+// screen, focus, carried cursor, crafting grid) is never serialized.
+
+/// Current `.msav` schema version for Accessories.
+pub const SAVE_SCHEMA_VERSION: u32 = 1u32
+
+/// Magic tag for the master UUID index payload (`"ACIX"`).
+pub const SAVE_MAGIC_INDEX: u32 = 0x5849_4341u32
+
+/// Magic tag for one per-entity holder payload (`"ACH1"`).
+pub const SAVE_MAGIC_HOLDER: u32 = 0x3148_4341u32
+
+/// Magic tag for the shared `ComponentStore` payload (`"ACC1"`).
+pub const SAVE_MAGIC_COMPS: u32 = 0x3143_4341u32
+
+/// Maximum accepted uncompressed payload bytes per blob (60 KiB, safely under 64 KiB vtable cap).
+pub const MAX_SAVE_BLOB_BYTES: u64 = 61_440u64
+
+/// Primary blob key for the master UUID index.
+pub const BLOB_KEY_INDEX_PRI: u64 = 0x4143_4353_0000_0001u64
+
+/// Backup blob key for the master UUID index.
+pub const BLOB_KEY_INDEX_BAK: u64 = 0x4143_4353_0000_0002u64
+
+/// Primary blob key for the shared `ComponentStore`.
+pub const BLOB_KEY_COMPS_PRI: u64 = 0x4143_4353_0000_0003u64
+
+/// Backup blob key for the shared `ComponentStore`.
+pub const BLOB_KEY_COMPS_BAK: u64 = 0x4143_4353_0000_0004u64
+
+/// Optional saved raw `MCP1` component patch entry (populated once `GAP-ACC-08` / `GAP-CW-02` lands).
+pub struct SavedMcp1Entry {
+    /// Original `meta_id`.
+    pub meta_id: u32
+    /// Canonical `MCP1` bytes.
+    pub bytes: Vec<u8>
+}
+
+/// Decoded per-entity holder save record.
+pub struct DecodedHolderSave {
+    /// Restored entity holder.
+    pub holder: EntityHolder
+    /// Embedded `MCP1` patches stored alongside this holder (empty on `snap-8a9777f1`).
+    pub mcp1_entries: Vec<SavedMcp1Entry>
+    /// `true` when recovered from the backup blob.
+    pub recovered_from_backup: bool
+}
+
+/// Computes the deterministic primary (`backup = false`) or backup (`backup = true`) blob key for `uuid`.
+@budget(max_heap_allocs: 0)
+pub fn holder_blob_key(uuid: Uuid128, backup: bool) -> u64 {
+    let buf: [u8; 17] = [0u8; 17]
+    wire.put_u64_le(mut buf, 0u64, uuid.hi)
+    wire.put_u64_le(mut buf, 8u64, uuid.lo)
+    buf[16u64] = if backup { 2u8 } else { 1u8 }
+    let h: u64 = std.hash.xxh64(buf, 0x4143_4353_484C_4452u64)
+    // Avoid colliding with reserved fixed keys 0..=0xFF.
+    if (h & 0xFFFF_FFFF_FFFF_FF00u64) == 0u64 { h | 0x0100_0000_0000_0000u64 } else { h }
+}
+
+// ---------------------------------------------------------------------------
+// Shared bounded binary reader/writer helpers (also reused by protocol & api)
+// ---------------------------------------------------------------------------
+
+/// Writes a length-prefixed (`u16` LE) UTF-8 string into `b` (clamped to `65535`).
+pub fn bw_put_str(mut b: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n: u64 = if raw.len() > 65535u64 { 65535u64 } else { raw.len() }
+    b.push_u16_le(n.to_u16())
+    if n > 0u64 {
+        b.push_bytes(raw[0u64..n])
+    }
+}
+
+/// Writes an `i32` little-endian into `b`.
+pub fn bw_put_i32(mut b: std.bytes.Bytes, v: i32) {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+/// Writes a fixed 33-byte `AccessoryStack` record (or 1-byte `0` tag when empty).
+pub fn bw_put_stack(mut b: std.bytes.Bytes, s: AccessoryStack) {
+    if stack_is_empty(s) {
+        b.push_byte(0u8)
+        return
+    }
+    b.push_byte(1u8)
+    b.push_u64_le(s.item_hash)
+    b.push_u32_le(s.meta_id)
+    b.push_u32_le(s.count)
+    b.push_u32_le(s.damage)
+    b.push_u32_le(s.max_damage)
+    b.push_u32_le(s.comp_id)
+    b.push_u16_le(s.max_stack)
+    b.push_u16_le(s.flags & STACK_FLAG_MASK)
+    b.push_byte(s.equip_slot)
+}
+
+/// Writes `PlayerOptions` into `b`.
+pub fn bw_put_options(mut b: std.bytes.Bytes, o: PlayerOptions) {
+    b.push_byte(equip_control_to_u8(o.equip_control))
+    let bits: u16 = 0u16
+    if o.show_unused_slots { bits = bits | (1u16 << 0u16) }
+    if o.show_cosmetic_slots { bits = bits | (1u16 << 1u16) }
+    if o.side_by_side_slots { bits = bits | (1u16 << 2u16) }
+    if o.show_group_filter { bits = bits | (1u16 << 3u16) }
+    if o.entity_centered { bits = bits | (1u16 << 4u16) }
+    if o.side_by_side_entity { bits = bits | (1u16 << 5u16) }
+    if o.main_widget_position { bits = bits | (1u16 << 6u16) }
+    if o.side_widget_position { bits = bits | (1u16 << 7u16) }
+    if o.show_crafting_grid { bits = bits | (1u16 << 8u16) }
+    if o.advanced_settings { bits = bits | (1u16 << 9u16) }
+    b.push_u16_le(bits)
+    b.push_byte(o.column_amount)
+    b.push_byte(o.widget_type)
+    let gn: u64 = if o.filtered_groups.len() > MAX_SLOT_GROUPS { MAX_SLOT_GROUPS } else { o.filtered_groups.len() }
+    b.push_byte(gn.to_u8())
+    for i in 0u64..gn {
+        b.push_u64_le(o.filtered_groups[i])
+    }
+}
+
+/// Reads one `u8` from `raw` at `pos`.
+@budget(max_heap_allocs: 0)
+pub fn br_u8(raw: [u8], mut pos: u64) -> Option<u8> {
+    if pos + 1u64 > raw.len() { return .None }
+    let v: u8 = raw[pos]
+    pos += 1u64
+    .Some(v)
+}
+
+/// Reads one `u16` LE from `raw` at `pos`.
+@budget(max_heap_allocs: 0)
+pub fn br_u16(raw: [u8], mut pos: u64) -> Option<u16> {
+    if pos + 2u64 > raw.len() { return .None }
+    let v: u16 = wire.get_u16_le(raw, pos)
+    pos += 2u64
+    .Some(v)
+}
+
+/// Reads one `u32` LE from `raw` at `pos`.
+@budget(max_heap_allocs: 0)
+pub fn br_u32(raw: [u8], mut pos: u64) -> Option<u32> {
+    if pos + 4u64 > raw.len() { return .None }
+    let v: u32 = wire.get_u32_le(raw, pos)
+    pos += 4u64
+    .Some(v)
+}
+
+/// Reads one `i32` LE from `raw` at `pos`.
+@budget(max_heap_allocs: 0)
+pub fn br_i32(raw: [u8], mut pos: u64) -> Option<i32> {
+    if pos + 4u64 > raw.len() { return .None }
+    let v: i32 = wire.get_i32_le(raw, pos)
+    pos += 4u64
+    .Some(v)
+}
+
+/// Reads one `u64` LE from `raw` at `pos`.
+@budget(max_heap_allocs: 0)
+pub fn br_u64(raw: [u8], mut pos: u64) -> Option<u64> {
+    if pos + 8u64 > raw.len() { return .None }
+    let v: u64 = wire.get_u64_le(raw, pos)
+    pos += 8u64
+    .Some(v)
+}
+
+/// Reads a bounded `u16`-prefixed UTF-8 string from `raw` at `pos`.
+pub fn br_str(raw: [u8], mut pos: u64, max_len: u64) -> Option<str> {
+    let .Some(n_u16) = br_u16(raw, mut pos) else { return .None }
+    let n: u64 = n_u16.to_u64()
+    if n > max_len || pos + n > raw.len() { return .None }
+    let sl: [u8] = raw[pos..(pos + n)]
+    pos += n
+    match (try std.text.from_utf8_slice(sl)) {
+        .Ok { value } => .Some(move value),
+        .Err { error: _ } => .None,
+    }
+}
+
+/// Reads an `AccessoryStack` written by `bw_put_stack`, rejecting `META_ID_INVALID` and out-of-range counts.
+@budget(max_heap_allocs: 0)
+pub fn br_stack(raw: [u8], mut pos: u64) -> Option<AccessoryStack> {
+    let .Some(tag) = br_u8(raw, mut pos) else { return .None }
+    if tag == 0u8 {
+        return .Some(stack_empty())
+    }
+    if tag != 1u8 { return .None }
+    let .Some(item_hash) = br_u64(raw, mut pos) else { return .None }
+    let .Some(meta_id) = br_u32(raw, mut pos) else { return .None }
+    let .Some(count) = br_u32(raw, mut pos) else { return .None }
+    let .Some(damage) = br_u32(raw, mut pos) else { return .None }
+    let .Some(max_damage) = br_u32(raw, mut pos) else { return .None }
+    let .Some(comp_id) = br_u32(raw, mut pos) else { return .None }
+    let .Some(max_stack) = br_u16(raw, mut pos) else { return .None }
+    let .Some(flags) = br_u16(raw, mut pos) else { return .None }
+    let .Some(equip_slot) = br_u8(raw, mut pos) else { return .None }
+    if item_hash == 0u64 || count == 0u32 || count > VANILLA_MAX_STACK || meta_id == META_ID_INVALID {
+        return .None
+    }
+    if max_stack == 0u16 || max_stack > 99u16 || equip_slot > 7u8 {
+        return .None
+    }
+    if (flags & (~STACK_FLAG_MASK)) != 0u16 {
+        return .None
+    }
+    .Some(AccessoryStack {
+        item_hash: item_hash
+        meta_id: meta_id
+        count: count
+        damage: damage
+        max_damage: max_damage
+        comp_id: comp_id
+        max_stack: max_stack
+        flags: flags
+        equip_slot: equip_slot
+    })
+}
+
+/// Reads `PlayerOptions` written by `bw_put_options`.
+pub fn br_options(raw: [u8], mut pos: u64) -> Option<PlayerOptions> {
+    let .Some(ec_b) = br_u8(raw, mut pos) else { return .None }
+    let .Some(ec) = equip_control_from_u8(ec_b) else { return .None }
+    let .Some(bits) = br_u16(raw, mut pos) else { return .None }
+    if (bits & 0xFC00u16) != 0u16 { return .None }
+    let .Some(cols) = br_u8(raw, mut pos) else { return .None }
+    let .Some(wtype) = br_u8(raw, mut pos) else { return .None }
+    if wtype != WIDGET_PAGINATED && wtype != WIDGET_SCROLLABLE { return .None }
+    if cols == 0u8 || cols > 9u8 { return .None }
+    let .Some(gn_b) = br_u8(raw, mut pos) else { return .None }
+    let gn: u64 = gn_b.to_u64()
+    if gn > MAX_SLOT_GROUPS { return .None }
+    let fg: Vec<u64> = Vec.with_capacity<u64>(gn)
+    for _i in 0u64..gn {
+        let .Some(gh) = br_u64(raw, mut pos) else { return .None }
+        if gh != 0u64 { fg.push(gh) }
+    }
+    let o: PlayerOptions = PlayerOptions {
+        equip_control: ec
+        show_unused_slots: (bits & (1u16 << 0u16)) != 0u16
+        show_cosmetic_slots: (bits & (1u16 << 1u16)) != 0u16
+        side_by_side_slots: (bits & (1u16 << 2u16)) != 0u16
+        column_amount: cols
+        widget_type: wtype
+        show_group_filter: (bits & (1u16 << 3u16)) != 0u16
+        filtered_groups: move fg
+        entity_centered: (bits & (1u16 << 4u16)) != 0u16
+        side_by_side_entity: (bits & (1u16 << 5u16)) != 0u16
+        main_widget_position: (bits & (1u16 << 6u16)) != 0u16
+        side_widget_position: (bits & (1u16 << 7u16)) != 0u16
+        show_crafting_grid: (bits & (1u16 << 8u16)) != 0u16
+        advanced_settings: (bits & (1u16 << 9u16)) != 0u16
+    }
+    player_options_sanitize(mut o)
+    .Some(move o)
+}
+
+// ---------------------------------------------------------------------------
+// Envelope-wrapped index, holder, and component codecs
+// ---------------------------------------------------------------------------
+
+priv fn wrap_envelope(world_tick: u64, payload: [u8]) -> Option<Vec<u8>> {
+    if payload.len() > MAX_SAVE_BLOB_BYTES { return .None }
+    match (try save.encode_world_save_envelope(MOD_ID, SAVE_SCHEMA_VERSION, world_tick, payload, true)) {
+        .Ok { value } => {
+            if value.len() > MAX_SAVE_BLOB_BYTES { .None } else { .Some(move value) }
+        },
+        .Err { error: _ } => .None,
+    }
+}
+
+priv fn unwrap_envelope(primary: [u8], backup: [u8]) -> Option<(Vec<u8>, bool)> {
+    let res: save.WorldSaveLoadResult = save.decode_world_save_with_fallback(
+        primary, backup, MOD_ID, MAX_SAVE_BLOB_BYTES,
+    )
+    let recovered: bool = res.recovered_from_backup
+    let .Some(env) = res.envelope else { return .None }
+    if env.schema_version != SAVE_SCHEMA_VERSION {
+        return .None
+    }
+    .Some((env.payload, recovered))
+}
+
+/// Encodes the master UUID index into a checksummed `WorldSaveEnvelope`.
+pub fn encode_index_envelope(uuids: [Uuid128], world_tick: u64) -> Option<Vec<u8>> {
+    if uuids.len() > MAX_ENTITY_HOLDERS { return .None }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + uuids.len() * 16u64)
+    b.push_u32_le(SAVE_MAGIC_INDEX)
+    b.push_u32_le(SAVE_SCHEMA_VERSION)
+    b.push_u32_le(uuids.len().to_u32())
+    for i in 0u64..uuids.len() {
+        b.push_u64_le(uuids[i].hi)
+        b.push_u64_le(uuids[i].lo)
+    }
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    wrap_envelope(world_tick, raw.view_of())
+}
+
+/// Decodes the master UUID index from primary/backup `WorldSaveEnvelope` bytes.
+pub fn decode_index_envelope(primary: [u8], backup: [u8]) -> Option<Vec<Uuid128>> {
+    let .Some((raw, _rec)) = unwrap_envelope(primary, backup) else { return .None }
+    let sl: [u8] = raw.view_of()
+    let pos: u64 = 0u64
+    let .Some(magic) = br_u32(sl, mut pos) else { return .None }
+    let .Some(ver) = br_u32(sl, mut pos) else { return .None }
+    let .Some(cnt_u32) = br_u32(sl, mut pos) else { return .None }
+    if magic != SAVE_MAGIC_INDEX || ver != SAVE_SCHEMA_VERSION { return .None }
+    let cnt: u64 = cnt_u32.to_u64()
+    if cnt > MAX_ENTITY_HOLDERS || pos + cnt * 16u64 != sl.len() { return .None }
+    let out: Vec<Uuid128> = Vec.with_capacity<Uuid128>(cnt)
+    for _i in 0u64..cnt {
+        let .Some(hi) = br_u64(sl, mut pos) else { return .None }
+        let .Some(lo) = br_u64(sl, mut pos) else { return .None }
+        let u: Uuid128 = Uuid128 { hi: hi, lo: lo }
+        if !uuid_is_zero(u) { out.push(u) }
+    }
+    .Some(move out)
+}
+
+/// Encodes one `EntityHolder` (only persistent modifiers when `include_transient == false`)
+/// plus optional `mcp1_entries` into raw payload bytes.
+pub fn encode_holder_payload(
+    h: EntityHolder,
+    include_transient: bool,
+    mcp1_entries: [SavedMcp1Entry],
+) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    b.push_u32_le(SAVE_MAGIC_HOLDER)
+    b.push_u32_le(SAVE_SCHEMA_VERSION)
+    b.push_u64_le(h.uuid.hi)
+    b.push_u64_le(h.uuid.lo)
+    b.push_u64_le(h.entity_type_hash)
+    b.push_u64_le(h.rev)
+    bw_put_options(mut b, h.options)
+
+    let cn: u64 = if h.containers.len() > MAX_SLOT_TYPES { MAX_SLOT_TYPES } else { h.containers.len() }
+    b.push_u16_le(cn.to_u16())
+    for ci in 0u64..cn {
+        bw_put_str(mut b, h.containers[ci].slot_name)
+        b.push_u32_le(h.containers[ci].base_size)
+        b.push_byte(if h.containers[ci].allow_resizing { 1u8 } else { 0u8 })
+        let sn: u64 = h.containers[ci].items.len()
+        let clamped_sn: u64 = if sn > MAX_SLOTS_PER_TYPE.to_u64() { MAX_SLOTS_PER_TYPE.to_u64() } else { sn }
+        b.push_u16_le(clamped_sn.to_u16())
+        for si in 0u64..clamped_sn {
+            bw_put_stack(mut b, h.containers[ci].items[si])
+            let cs: AccessoryStack = if si < h.containers[ci].cosmetics.len() { h.containers[ci].cosmetics[si] } else { stack_empty() }
+            bw_put_stack(mut b, cs)
+            let vis: bool = container_should_render(h.containers[ci], si)
+            b.push_byte(if vis { 1u8 } else { 0u8 })
+        }
+        // Count modifiers to serialize.
+        let mcnt: u64 = 0u64
+        for mi in 0u64..h.containers[ci].modifiers.len() {
+            if (include_transient || h.containers[ci].modifiers[mi].persistent) && mcnt < MAX_MODIFIERS_PER_SLOT {
+                mcnt += 1u64
+            }
+        }
+        b.push_u16_le(mcnt.to_u16())
+        let written: u64 = 0u64
+        for mi in 0u64..h.containers[ci].modifiers.len() {
+            if written >= mcnt { break }
+            if include_transient || h.containers[ci].modifiers[mi].persistent {
+                bw_put_str(mut b, h.containers[ci].modifiers[mi].id)
+                b.push_u64_le(h.containers[ci].modifiers[mi].amount.to_bits())
+                b.push_byte(attr_op_to_u8(h.containers[ci].modifiers[mi].op))
+                b.push_byte(if h.containers[ci].modifiers[mi].persistent { 1u8 } else { 0u8 })
+                written += 1u64
+            }
+        }
+    }
+
+    // Embedded MCP1 patch table (ready for GAP-ACC-08 / GAP-CW-02).
+    let mn: u64 = if mcp1_entries.len() > 256u64 { 256u64 } else { mcp1_entries.len() }
+    b.push_u16_le(mn.to_u16())
+    for i in 0u64..mn {
+        b.push_u32_le(mcp1_entries[i].meta_id)
+        let blen: u64 = mcp1_entries[i].bytes.len()
+        b.push_u32_le(blen.to_u32())
+        b.push_bytes(mcp1_entries[i].bytes.view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes raw `EntityHolder` payload bytes (strict exact-length check, zero traps).
+/// When `mark_unresolved_jvm_meta` is true, any stack with a JVM-range `meta_id`
+/// (`1..0x7FFF_FFFF`) lacking an entry in `mcp1_entries` is tagged `STACK_FLAG_META_UNRESOLVED`
+/// so it cannot be silently voided by a cleared `ComponentInternBridge`.
+pub fn decode_holder_payload(
+    raw: [u8],
+    mark_unresolved_jvm_meta: bool,
+) -> Option<(EntityHolder, Vec<SavedMcp1Entry>)> {
+    if raw.len() > MAX_SAVE_BLOB_BYTES { return .None }
+    let pos: u64 = 0u64
+    let .Some(magic) = br_u32(raw, mut pos) else { return .None }
+    let .Some(ver) = br_u32(raw, mut pos) else { return .None }
+    if magic != SAVE_MAGIC_HOLDER || ver != SAVE_SCHEMA_VERSION { return .None }
+    let .Some(uhi) = br_u64(raw, mut pos) else { return .None }
+    let .Some(ulo) = br_u64(raw, mut pos) else { return .None }
+    let uuid: Uuid128 = Uuid128 { hi: uhi, lo: ulo }
+    if uuid_is_zero(uuid) { return .None }
+    let .Some(etype) = br_u64(raw, mut pos) else { return .None }
+    let .Some(rev) = br_u64(raw, mut pos) else { return .None }
+    let .Some(opts) = br_options(raw, mut pos) else { return .None }
+
+    let .Some(cn_u16) = br_u16(raw, mut pos) else { return .None }
+    let cn: u64 = cn_u16.to_u64()
+    if cn > MAX_SLOT_TYPES { return .None }
+    let containers: Vec<SlotContainer> = Vec.with_capacity<SlotContainer>(cn)
+    for _ci in 0u64..cn {
+        let .Some(sname) = br_str(raw, mut pos, 96u64) else { return .None }
+        if !is_valid_id_str(sname, 96u64) { return .None }
+        let .Some(base_size) = br_u32(raw, mut pos) else { return .None }
+        if base_size > MAX_SLOTS_PER_TYPE { return .None }
+        let .Some(ar_b) = br_u8(raw, mut pos) else { return .None }
+        if ar_b > 1u8 { return .None }
+        let .Some(sn_u16) = br_u16(raw, mut pos) else { return .None }
+        let sn: u64 = sn_u16.to_u64()
+        if sn > MAX_SLOTS_PER_TYPE.to_u64() { return .None }
+        let items: Vec<AccessoryStack> = Vec.with_capacity<AccessoryStack>(sn)
+        let cosm: Vec<AccessoryStack> = Vec.with_capacity<AccessoryStack>(sn)
+        let prev: Vec<AccessoryStack> = Vec.filled<AccessoryStack>(sn, stack_empty())
+        let vis: Vec<bool> = Vec.with_capacity<bool>(sn)
+        for _si in 0u64..sn {
+            let .Some(st) = br_stack(raw, mut pos) else { return .None }
+            let .Some(cs) = br_stack(raw, mut pos) else { return .None }
+            let .Some(vb) = br_u8(raw, mut pos) else { return .None }
+            if vb > 1u8 { return .None }
+            items.push(st)
+            cosm.push(cs)
+            vis.push(vb == 1u8)
+        }
+        let .Some(mn_u16) = br_u16(raw, mut pos) else { return .None }
+        let mn: u64 = mn_u16.to_u64()
+        if mn > MAX_MODIFIERS_PER_SLOT { return .None }
+        let mods: Vec<SlotModifier> = Vec.with_capacity<SlotModifier>(mn)
+        for _mi in 0u64..mn {
+            let .Some(mid) = br_str(raw, mut pos, 128u64) else { return .None }
+            if !is_valid_id_str(mid, 128u64) { return .None }
+            let .Some(amt_bits) = br_u64(raw, mut pos) else { return .None }
+            let amt: f64 = f64.from_bits(amt_bits)
+            if !std.f64.is_finite(amt) || amt < -1024.0f64 || amt > 1024.0f64 { return .None }
+            let .Some(op_b) = br_u8(raw, mut pos) else { return .None }
+            let .Some(op) = attr_op_from_u8(op_b) else { return .None }
+            let .Some(pb) = br_u8(raw, mut pos) else { return .None }
+            if pb > 1u8 { return .None }
+            let mh: u64 = prim.id_hash_full(mid)
+            mods.push(SlotModifier {
+                id: move mid
+                id_hash: mh
+                amount: amt
+                op: op
+                persistent: pb == 1u8
+            })
+        }
+        let sh: u64 = prim.id_hash_full(sname)
+        containers.push(SlotContainer {
+            slot_name: move sname
+            slot_hash: sh
+            base_size: base_size
+            allow_resizing: ar_b == 1u8
+            items: move items
+            cosmetics: move cosm
+            prev_items: move prev
+            render_visible: move vis
+            modifiers: move mods
+        })
+    }
+
+    let .Some(mcp_n_u16) = br_u16(raw, mut pos) else { return .None }
+    let mcp_n: u64 = mcp_n_u16.to_u64()
+    if mcp_n > 256u64 { return .None }
+    let mcp1: Vec<SavedMcp1Entry> = Vec.with_capacity<SavedMcp1Entry>(mcp_n)
+    for _i in 0u64..mcp_n {
+        let .Some(mid) = br_u32(raw, mut pos) else { return .None }
+        let .Some(blen_u32) = br_u32(raw, mut pos) else { return .None }
+        let blen: u64 = blen_u32.to_u64()
+        if mid == 0u32 || mid == META_ID_INVALID || blen > 32_768u64 || pos + blen > raw.len() {
+            return .None
+        }
+        let bytes: Vec<u8> = Vec.with_capacity<u8>(blen)
+        for k in 0u64..blen { bytes.push(raw[pos + k]) }
+        pos += blen
+        mcp1.push(SavedMcp1Entry { meta_id: mid, bytes: move bytes })
+    }
+    if pos != raw.len() { return .None }
+
+    if mark_unresolved_jvm_meta {
+        for ci in 0u64..containers.len() {
+            for si in 0u64..containers[ci].items.len() {
+                containers[ci].items[si] = tag_if_unresolved(containers[ci].items[si], mcp1.view_of())
+                containers[ci].cosmetics[si] = tag_if_unresolved(containers[ci].cosmetics[si], mcp1.view_of())
+            }
+        }
+    }
+
+    let h: EntityHolder = EntityHolder {
+        uuid: uuid
+        entity_type_hash: etype
+        containers: move containers
+        options: move opts
+        rev: if rev == 0u64 { 1u64 } else { rev }
+        dirty: false
+        was_dead: false
+        last_dim: 0i32
+        has_last_dim: false
+        load_failed: false
+    }
+    .Some((move h, move mcp1))
+}
+
+priv fn tag_if_unresolved(st: AccessoryStack, mcp1: [SavedMcp1Entry]) -> AccessoryStack {
+    if stack_is_empty(st) || st.meta_id == 0u32 {
+        return st
+    }
+    for i in 0u64..mcp1.len() {
+        if mcp1[i].meta_id == st.meta_id {
+            return st
+        }
+    }
+    let out: AccessoryStack = st
+    out.flags = out.flags | STACK_FLAG_META_UNRESOLVED
+    out
+}
+
+/// Encodes one `EntityHolder` into a checksummed `WorldSaveEnvelope`.
+pub fn encode_holder_envelope(
+    h: EntityHolder,
+    world_tick: u64,
+    mcp1_entries: [SavedMcp1Entry],
+) -> Option<Vec<u8>> {
+    let payload: Vec<u8> = encode_holder_payload(h, false, mcp1_entries)
+    wrap_envelope(world_tick, payload.view_of())
+}
+
+/// Decodes one `EntityHolder` from primary/backup `WorldSaveEnvelope` bytes.
+pub fn decode_holder_envelope(
+    primary: [u8],
+    backup: [u8],
+    mark_unresolved_jvm_meta: bool,
+) -> Option<DecodedHolderSave> {
+    let .Some((raw, rec)) = unwrap_envelope(primary, backup) else { return .None }
+    let .Some((holder, mcp1)) = decode_holder_payload(raw.view_of(), mark_unresolved_jvm_meta) else {
+        // If primary envelope passed outer checksum but failed inner schema, retry backup directly.
+        if !rec && backup.len() > 0u64 {
+            let empty: [u8; 0] = []
+            let .Some((braw, _)) = unwrap_envelope(backup, empty) else { return .None }
+            let .Some((bh, bm)) = decode_holder_payload(braw.view_of(), mark_unresolved_jvm_meta) else { return .None }
+            return .Some(DecodedHolderSave { holder: move bh, mcp1_entries: move bm, recovered_from_backup: true })
+        }
+        return .None
+    }
+    .Some(DecodedHolderSave { holder: move holder, mcp1_entries: move mcp1, recovered_from_backup: rec })
+}
+
+/// Reads a single blob from `marrow.Save.load_blob`.
+/// Returns `(bytes, status)` where `status`: `0 = present`, `1 = absent`, `2 = error`.
+pub fn load_save_blob_raw(key: u64) -> (Vec<u8>, u8) needs { marrow.Save } {
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Save.load_blob(key, mut empty)
+    if total == -1i64 {
+        return ([], 1u8)
+    }
+    if total <= 0i64 || total.to_u64() > MAX_SAVE_BLOB_BYTES {
+        return ([], 2u8)
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+    if got != total {
+        return ([], 2u8)
+    }
+    (move buf, 0u8)
+}
+
+/// Writes `encoded` to `pri_key` after rotating the existing primary into `bak_key`.
+pub fn write_save_blob_with_backup(pri_key: u64, bak_key: u64, encoded: [u8]) -> bool needs { marrow.Save } {
+    let (prev, st) = load_save_blob_raw(pri_key)
+    if st == 0u8 && prev.len() > 0u64 {
+        let _ = marrow.Save.save_blob(bak_key, prev.view_of())
+    }
+    marrow.Save.save_blob(pri_key, encoded)
+}

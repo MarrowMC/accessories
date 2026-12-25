@@ -1,0 +1,193 @@
+namespace accessories
+
+// Vanilla container-screen toggle button overlay (Pillar A `Ui.menu_screen_info`
+// + `HOOK_SCREEN_MOUSE`) and sharp Minecraft-style transient feedback toast.
+//
+// Strictly anchored to `left_pos` / `top_pos` (never hardcoded screen pixels),
+// so opening/closing the vanilla recipe book shifts the button automatically.
+
+/// Size in logical GUI pixels of the upstream `accessories_open_icon.png` button.
+pub const OPEN_BTN_SIZE: i32 = 8i32
+
+/// VFS path for the idle 8x8 open-screen icon.
+pub const SPR_OPEN_ICON: str = "assets/accessories/textures/gui/accessories_open_icon.png"
+/// VFS path for the hovered 8x8 open-screen icon.
+pub const SPR_OPEN_ICON_HOVER: str = "assets/accessories/textures/gui/accessories_open_icon_hovered.png"
+
+/// Computed placement of the injected 8x8 Accessories button on a vanilla container screen.
+@derive(Copy, Eq)
+pub struct InjectedButton {
+    /// Left X in logical GUI pixels.
+    pub x: i32
+    /// Top Y in logical GUI pixels.
+    pub y: i32
+    /// Width in logical GUI pixels (`8`).
+    pub w: i32
+    /// Height in logical GUI pixels (`8`).
+    pub h: i32
+    /// `true` when injected onto `CreativeModeInventoryScreen`'s inventory tab.
+    pub is_creative: bool
+}
+
+/// Computes the injected button rect for the currently open vanilla container screen, or `.None`.
+///
+/// Matches upstream `AccessoriesScreenTransitionHelper`:
+/// - `InventoryScreen` (`container_id == 0`, `menu_type_hash == 0`, not creative, not `MarrowScreen`): default `(66, 8)`.
+/// - `CreativeModeInventoryScreen` (`MENU_SCREEN_FLAG_CREATIVE | MENU_SCREEN_FLAG_CREATIVE_INV_TAB`): default `(96, 6)`.
+/// - `HorseInventoryScreen` awaits `GAP-ACC-09` / `GAP-CS-1` (screen class + `mount` entity ID).
+@budget(max_heap_allocs: 0)
+pub fn compute_injected_button(
+    cfg: Config,
+    menu: marrow.MenuInfo,
+    info: marrow.MenuScreenInfo,
+) -> Option<InjectedButton> {
+    if (info.flags & marrow.MENU_SCREEN_FLAG_MARROW_SCREEN) != 0u32 {
+        return .None
+    }
+    if info.image_width <= 0i32 || info.image_height <= 0i32 {
+        return .None
+    }
+    let is_creative: bool = (info.flags & marrow.MENU_SCREEN_FLAG_CREATIVE) != 0u32
+    if is_creative {
+        if (info.flags & marrow.MENU_SCREEN_FLAG_CREATIVE_INV_TAB) == 0u32 {
+            return .None
+        }
+        let .Some((ox, oy)) = config_button_offset(cfg, "minecraft:creative_player_inventory") else {
+            return .None
+        }
+        return .Some(InjectedButton {
+            x: info.left_pos + ox
+            y: info.top_pos + oy
+            w: OPEN_BTN_SIZE
+            h: OPEN_BTN_SIZE
+            is_creative: true
+        })
+    }
+    // Vanilla survival `InventoryScreen` owns `container_id == 0` and unregistered `menu_type_hash == 0` (46 slots).
+    if info.container_id == 0i32 && menu.menu_type_hash == 0u64 && menu.slot_count >= 45u32 {
+        let .Some((ox, oy)) = config_button_offset(cfg, "minecraft:player_inventory") else {
+            return .None
+        }
+        return .Some(InjectedButton {
+            x: info.left_pos + ox
+            y: info.top_pos + oy
+            w: OPEN_BTN_SIZE
+            h: OPEN_BTN_SIZE
+            is_creative: false
+        })
+    }
+    .None
+}
+
+/// Zero-allocation hit test for an `InjectedButton` in logical GUI coordinates.
+@budget(max_heap_allocs: 0)
+pub fn injected_button_contains(btn: InjectedButton, mx: f64, my: f64) -> bool {
+    if !std.f64.is_finite(mx) || !std.f64.is_finite(my) { return false }
+    let x0: f64 = btn.x.to_f64()
+    let y0: f64 = btn.y.to_f64()
+    mx >= x0 && mx < x0 + btn.w.to_f64() && my >= y0 && my < y0 + btn.h.to_f64()
+}
+
+/// Draws a solid sharp-cornered rectangle (`radius_px = 0`).
+pub fn ui_fill(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    if r.w <= 0.0f32 || r.h <= 0.0f32 || (rgba & 0xFFu32) == 0u32 { return }
+    marrow.Ui.surface(r, marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: rgba
+        rgba1: 0u32
+        radius_px: 0u8
+        border_half_px: 0u8
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: 0u8
+    })
+}
+
+/// Draws a crisp 1px hollow pixel border inside `r`.
+pub fn ui_border_1px(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    if r.w < 2.0f32 || r.h < 2.0f32 { return }
+    ui_fill(marrow.rect(r.x, r.y, r.w, 1.0f32), rgba)
+    ui_fill(marrow.rect(r.x, r.y + r.h - 1.0f32, r.w, 1.0f32), rgba)
+    ui_fill(marrow.rect(r.x, r.y + 1.0f32, 1.0f32, r.h - 2.0f32), rgba)
+    ui_fill(marrow.rect(r.x + r.w - 1.0f32, r.y + 1.0f32, 1.0f32, r.h - 2.0f32), rgba)
+}
+
+/// Draws a sprite from its `.clot` VFS path with exact `src_w x src_h` pixel rect.
+pub fn ui_draw_vfs_sprite(path: str, src_w: f32, src_h: f32, dst: marrow.Rect, tint: u32) -> bool needs { marrow.Ui } {
+    let key: u64 = prim.id_hash_full(path)
+    marrow.Ui.sprite(key, marrow.rect(0.0f32, 0.0f32, src_w, src_h), dst, tint)
+}
+
+/// Draws the injected 8x8 toggle button on `InventoryScreen` / `CreativeModeInventoryScreen`,
+/// publishes its JEI exclusion rect, and shows a localized tooltip when hovered.
+pub fn draw_inventory_toggle_button(
+    btn: InjectedButton,
+    labels: Labels,
+    dark_mode: bool,
+    mx: f32,
+    my: f32,
+) needs { marrow.Ui } {
+    let r: marrow.Rect = marrow.rect(btn.x.to_f32(), btn.y.to_f32(), btn.w.to_f32(), btn.h.to_f32())
+    let hovered: bool = mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h
+    marrow.Ui.r#region("accessories.open_btn", r, true)
+    let path: str = if hovered { SPR_OPEN_ICON_HOVER } else { SPR_OPEN_ICON }
+    let ok: bool = ui_draw_vfs_sprite(path, 8.0f32, 8.0f32, r, 0xFFFF_FFFFu32)
+    if !ok {
+        // Crisp 1px beveled fallback only when sprite atlas is absent (e.g. bare SimHost).
+        ui_fill(r, if hovered { 0xB8E0B8FFu32 } else { 0x6E6E76FFu32 })
+        ui_border_1px(r, 0x101014FFu32)
+    }
+    if hovered {
+        let th: kit_vanilla.VanillaTheme = if dark_mode {
+            kit_vanilla.VanillaTheme.dark()
+        } else {
+            kit_vanilla.VanillaTheme.light()
+        }
+        let empty: [str; 0] = []
+        kit_vanilla.mc_tooltip_themed_sdk(th, "accessories.open_btn.tip", labels.open_screen, empty)
+    }
+}
+
+/// Transient sharp-cornered HUD status message (for command feedback until `FW-GAP-06` lands).
+pub struct FeedbackToast {
+    /// Message text (empty when inactive).
+    pub text: str
+    /// `true` for error styling (red-tinted text).
+    pub is_error: bool
+    /// Remaining client ticks before dismissal.
+    pub ticks_left: u32
+}
+
+/// Returns an inactive `FeedbackToast`.
+pub fn feedback_toast_empty() -> FeedbackToast {
+    FeedbackToast { text: "", is_error: false, ticks_left: 0u32 }
+}
+
+/// Draws `toast` as a sharp-cornered translucent Minecraft-style plate near the top center.
+pub fn draw_feedback_toast(toast: FeedbackToast) needs { marrow.Ui } {
+    if toast.ticks_left == 0u32 || toast.text.is_empty() { return }
+    let (vw, _vh) = marrow.Ui.viewport()
+    if vw <= 16.0f32 { return }
+    let tw: f32 = marrow.Ui.measure_text(toast.text, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)
+    let lh: f32 = marrow.Ui.line_height(0u8, 1.0f32)
+    let pw: f32 = std.f32.floor(tw + 12.0f32)
+    let ph: f32 = std.f32.floor(lh + 6.0f32)
+    let px: f32 = std.f32.floor((vw - pw) * 0.5f32)
+    let py: f32 = 8.0f32
+    let r: marrow.Rect = marrow.rect(px, py, pw, ph)
+    marrow.Ui.push_layer(.Tooltip)
+    ui_fill(r, 0x100A12D9u32)
+    ui_border_1px(r, if toast.is_error { 0xAA3333FFu32 } else { 0x504068FFu32 })
+    let ink: u32 = if toast.is_error { 0xFF6B6BFFu32 } else { 0xF0F0F0FFu32 }
+    marrow.Ui.glyph_run(
+        "accessories.toast",
+        toast.text,
+        px + 6.0f32,
+        py + 3.0f32,
+        0u8,
+        1.0f32,
+        ink,
+        marrow.GLYPH_FLAG_SHADOW,
+    )
+    marrow.Ui.pop_layer()
+}

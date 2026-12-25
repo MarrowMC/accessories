@@ -1,0 +1,647 @@
+namespace accessories
+
+// Public, mod-agnostic cross-mod API contract (`accessories.api@1`) for
+// downstream Marrow wearable and grave mods (`inmis`, `artifacts`,
+// `ironjetpacks`, `yigd`, etc.).
+//
+// Why a versioned binary IPC contract in addition to typed Blood structs:
+// In Marrow `snap-8a9777f1`, `Core.state_handle_get()` is strictly scoped to
+// the calling `mod_slot` (`packages/runtime/loader.blood:4110`), Blood has zero
+// global mutable state, and `marrow fuse --sandbox` forbids importing another
+// mod's `package.blood` (`cli/sandbox.blood:97`). Calling `accessories`'s
+// `StateLease` from `inmis`'s hook would read (and clear!) `inmis`'s own slot.
+// Once `GAP-ACC-01` (`Core.service_call` + `on_service_call`) lands in Marrow
+// core, `on_service_call` forwards straight into `handle_api_call` with zero
+// protocol changes.
+
+/// Canonical `provides` token and inter-mod service identifier.
+pub const API_SERVICE_ID: str = "accessories.api.v1"
+
+/// Version byte for `accessories.api@1` frames.
+pub const API_VERSION: u8 = 1u8
+
+/// API opcode: query whether an entity has `item_hash` equipped in any primary slot.
+pub const API_OP_IS_EQUIPPED: u16 = 1u16
+/// API opcode: read all equipped primary (and optionally cosmetic) stacks for an entity UUID.
+pub const API_OP_GET_EQUIPPED: u16 = 2u16
+/// API opcode: read one `(slot_hash, index, cosmetic)` stack and visibility flag.
+pub const API_OP_GET_SLOT: u16 = 3u16
+/// API opcode: write one `(slot_hash, index, cosmetic)` stack (requires caller `.WorldWrite` on server).
+pub const API_OP_SET_SLOT: u16 = 4u16
+/// API opcode: list all registered `SlotType`s (name, hash, order, amount, drop_rule).
+pub const API_OP_LIST_SLOT_TYPES: u16 = 5u16
+/// API opcode: add or update a slot-count modifier on an entity's container.
+pub const API_OP_ADD_SLOT_MODIFIER: u16 = 6u16
+/// API opcode: remove a slot-count modifier on an entity's container.
+pub const API_OP_REMOVE_SLOT_MODIFIER: u16 = 7u16
+/// API opcode: register or update a declarative `AccessorySpec` for an item.
+pub const API_OP_REGISTER_SPEC: u16 = 8u16
+/// API opcode: query aggregated `WearableTraits` for an entity.
+pub const API_OP_GET_TRAITS: u16 = 9u16
+/// API opcode: extract death-droppable stacks (for grave mods such as `yigd`) and return them with slot paths.
+pub const API_OP_EXTRACT_DEATH_DROPS: u16 = 10u16
+/// API opcode: restore saved `(slot_hash, index, cosmetic, stack)` entries (for `yigd` grave recovery), returning unplaced overflow.
+pub const API_OP_RESTORE_SLOTS: u16 = 11u16
+
+/// API status code: success.
+pub const API_STATUS_OK: u8 = 0u8
+/// API status code: malformed request or unknown opcode.
+pub const API_STATUS_BAD_REQ: u8 = 1u8
+/// API status code: target entity or slot not found.
+pub const API_STATUS_NOT_FOUND: u8 = 2u8
+/// API status code: caller lacks required capability or wrong side (mutation on client).
+pub const API_STATUS_DENIED: u8 = 3u8
+
+/// One addressed stack entry exchanged by `API_OP_GET_EQUIPPED`, `API_OP_EXTRACT_DEATH_DROPS`, and `API_OP_RESTORE_SLOTS`.
+@derive(Copy, Eq)
+pub struct ApiSlotEntry {
+    /// `xxh64(slot_name, 0)`.
+    pub slot_hash: u64
+    /// Zero-based slot index.
+    pub index: u32
+    /// `true` for cosmetic override slot.
+    pub cosmetic: bool
+    /// Render visibility flag.
+    pub visible: bool
+    /// Equipped stack.
+    pub stack: AccessoryStack
+}
+
+/// Typed `accessories.api@1` request.
+pub enum ApiRequest {
+    /// Check if `item_hash` is equipped on `uuid`.
+    IsEquipped { pub uuid: Uuid128, pub item_hash: u64 }
+    /// List all non-empty equipped stacks on `uuid`.
+    GetEquipped { pub uuid: Uuid128, pub include_cosmetics: bool }
+    /// Read one slot on `uuid`.
+    GetSlot { pub uuid: Uuid128, pub slot_hash: u64, pub index: u32, pub cosmetic: bool }
+    /// Set one slot on `uuid` (returns previous stack; requires `allow_write`).
+    SetSlot { pub uuid: Uuid128, pub slot_hash: u64, pub index: u32, pub cosmetic: bool, pub stack: AccessoryStack }
+    /// List all registered slot types.
+    ListSlotTypes
+    /// Add or replace a slot modifier on `uuid`.
+    AddSlotModifier { pub uuid: Uuid128, pub slot_hash: u64, pub id: str, pub amount: f64, pub op: AttrOp, pub persistent: bool }
+    /// Remove a slot modifier on `uuid`.
+    RemoveSlotModifier { pub uuid: Uuid128, pub slot_hash: u64, pub id_hash: u64 }
+    /// Register a declarative `AccessorySpec`.
+    RegisterSpec { pub spec: AccessorySpec }
+    /// Query aggregated `WearableTraits` for `uuid`.
+    GetTraits { pub uuid: Uuid128 }
+    /// Extract death-droppable entries with original slot coordinates (for `yigd`).
+    ExtractDeathDrops { pub uuid: Uuid128, pub keep_inventory: bool }
+    /// Restore entries into their original empty slots (for `yigd`), returning overflow entries.
+    RestoreSlots { pub uuid: Uuid128, pub entries: Vec<ApiSlotEntry> }
+}
+
+/// Typed `accessories.api@1` response.
+pub enum ApiResponse {
+    /// Error status (`API_STATUS_*`).
+    Error { pub status: u8 }
+    /// Boolean result (`IsEquipped`, `RegisterSpec`, `RemoveSlotModifier`).
+    Bool { pub value: bool }
+    /// Single slot result (`GetSlot`, `SetSlot` previous stack).
+    Slot { pub entry: ApiSlotEntry }
+    /// List of slot entries (`GetEquipped`, `ExtractDeathDrops`, `RestoreSlots` overflow, `AddSlotModifier` evicted).
+    Entries { pub entries: Vec<ApiSlotEntry> }
+    /// Aggregated wearable traits (`GetTraits`).
+    Traits { pub traits: WearableTraits }
+    /// Slot-type count + `(name_hash, amount, drop_rule)` summary (`ListSlotTypes`).
+    SlotTypes { pub items: Vec<(u64, u32, u8)> }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tri_to_u8(t: TriState) -> u8 {
+    match t {
+        .Default => 0u8,
+        .True => 1u8,
+        .False => 2u8,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tri_from_u8(v: u8) -> Option<TriState> {
+    if v == 0u8 { .Some(.Default) }
+    else if v == 1u8 { .Some(.True) }
+    else if v == 2u8 { .Some(.False) }
+    else { .None }
+}
+
+priv fn put_entry(mut b: std.bytes.Bytes, e: ApiSlotEntry) {
+    b.push_u64_le(e.slot_hash)
+    b.push_u32_le(e.index)
+    let fl: u8 = (if e.cosmetic { 1u8 } else { 0u8 }) | (if e.visible { 2u8 } else { 0u8 })
+    b.push_byte(fl)
+    bw_put_stack(mut b, e.stack)
+}
+
+priv fn read_entry(raw: [u8], mut pos: u64) -> Option<ApiSlotEntry> {
+    let .Some(sh) = br_u64(raw, mut pos) else { return .None }
+    let .Some(idx) = br_u32(raw, mut pos) else { return .None }
+    let .Some(fl) = br_u8(raw, mut pos) else { return .None }
+    if (fl & 0xFCu8) != 0u8 || idx >= MAX_SLOTS_PER_TYPE { return .None }
+    let .Some(st) = br_stack(raw, mut pos) else { return .None }
+    .Some(ApiSlotEntry {
+        slot_hash: sh
+        index: idx
+        cosmetic: (fl & 1u8) != 0u8
+        visible: (fl & 2u8) != 0u8
+        stack: st
+    })
+}
+
+/// Encodes an `ApiRequest` into `(opcode, payload_bytes)`.
+pub fn encode_api_request(req: ApiRequest) -> (u16, Vec<u8>) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte(API_VERSION)
+    let op: u16 = match req {
+        .IsEquipped { uuid, item_hash } => {
+            b.push_u64_le(uuid.hi)
+            b.push_u64_le(uuid.lo)
+            b.push_u64_le(item_hash)
+            API_OP_IS_EQUIPPED
+        },
+        .GetEquipped { uuid, include_cosmetics } => {
+            b.push_u64_le(uuid.hi)
+            b.push_u64_le(uuid.lo)
+            b.push_byte(if include_cosmetics { 1u8 } else { 0u8 })
+            API_OP_GET_EQUIPPED
+        },
+        .GetSlot { uuid, slot_hash, index, cosmetic } => {
+            b.push_u64_le(uuid.hi)
+            b.push_u64_le(uuid.lo)
+            b.push_u64_le(slot_hash)
+            b.push_u32_le(index)
+            b.push_byte(if cosmetic { 1u8 } else { 0u8 })
+            API_OP_GET_SLOT
+        },
+        .SetSlot { uuid, slot_hash, index, cosmetic, stack } => {
+            b.push_u64_le(uuid.hi)
+            b.push_u64_le(uuid.lo)
+            b.push_u64_le(slot_hash)
+            b.push_u32_le(index)
+            b.push_byte(if cosmetic { 1u8 } else { 0u8 })
+            bw_put_stack(mut b, stack)
+            API_OP_SET_SLOT
+        },
+        .ListSlotTypes => API_OP_LIST_SLOT_TYPES,
+        .AddSlotModifier { uuid, slot_hash, id, amount, op: aop, persistent } => {
+            b.push_u64_le(uuid.hi)
+            b.push_u64_le(uuid.lo)
+            b.push_u64_le(slot_hash)
+            bw_put_str(mut b, id)
+            b.push_u64_le(amount.to_bits())
+            b.push_byte(attr_op_to_u8(aop))
+            b.push_byte(if persistent { 1u8 } else { 0u8 })
+            API_OP_ADD_SLOT_MODIFIER
+        },
+        .RemoveSlotModifier { uuid, slot_hash, id_hash } => {
+            b.push_u64_le(uuid.hi)
+            b.push_u64_le(uuid.lo)
+            b.push_u64_le(slot_hash)
+            b.push_u64_le(id_hash)
+            API_OP_REMOVE_SLOT_MODIFIER
+        },
+        .RegisterSpec { spec } => {
+            b.push_u64_le(spec.item_hash)
+            b.push_byte(drop_rule_to_u8(spec.drop_rule))
+            b.push_u16_le(spec.max_stack)
+            let bits: u8 = 0u8
+            if spec.allow_equip { bits = bits | 1u8 }
+            if spec.allow_unequip { bits = bits | 2u8 }
+            if spec.can_equip_from_use { bits = bits | 4u8 }
+            if spec.can_equip_from_dispenser { bits = bits | 8u8 }
+            if spec.hide_default_render { bits = bits | 16u8 }
+            b.push_byte(bits)
+            b.push_u64_le(spec.equip_sound_hash)
+            b.push_byte(tri_to_u8(spec.piglin_neutral))
+            b.push_byte(tri_to_u8(spec.walk_on_snow))
+            b.push_byte(tri_to_u8(spec.can_freeze))
+            b.push_byte(tri_to_u8(spec.gaze_disguise))
+            bw_put_i32(mut b, spec.fortune_bonus.to_i32())
+            bw_put_i32(mut b, spec.looting_bonus.to_i32())
+            API_OP_REGISTER_SPEC
+        },
+        .GetTraits { uuid } => {
+            b.push_u64_le(uuid.hi)
+            b.push_u64_le(uuid.lo)
+            API_OP_GET_TRAITS
+        },
+        .ExtractDeathDrops { uuid, keep_inventory } => {
+            b.push_u64_le(uuid.hi)
+            b.push_u64_le(uuid.lo)
+            b.push_byte(if keep_inventory { 1u8 } else { 0u8 })
+            API_OP_EXTRACT_DEATH_DROPS
+        },
+        .RestoreSlots { uuid, entries } => {
+            b.push_u64_le(uuid.hi)
+            b.push_u64_le(uuid.lo)
+            let n: u64 = if entries.len() > 256u64 { 256u64 } else { entries.len() }
+            b.push_u16_le(n.to_u16())
+            for i in 0u64..n { put_entry(mut b, entries[i]) }
+            API_OP_RESTORE_SLOTS
+        },
+    }
+    (op, std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn encode_err(status: u8) -> Vec<u8> {
+    [API_VERSION, status, 0u8]
+}
+
+priv fn encode_bool(v: bool) -> Vec<u8> {
+    [API_VERSION, API_STATUS_OK, 1u8, if v { 1u8 } else { 0u8 }]
+}
+
+priv fn encode_entries(entries: [ApiSlotEntry]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + entries.len() * 48u64)
+    b.push_byte(API_VERSION)
+    b.push_byte(API_STATUS_OK)
+    b.push_byte(3u8)
+    let n: u64 = if entries.len() > 512u64 { 512u64 } else { entries.len() }
+    b.push_u16_le(n.to_u16())
+    for i in 0u64..n { put_entry(mut b, entries[i]) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes a binary response returned by `handle_api_call`.
+pub fn decode_api_response(raw: [u8]) -> Option<ApiResponse> {
+    if raw.len() < 3u64 { return .None }
+    let pos: u64 = 0u64
+    let .Some(ver) = br_u8(raw, mut pos) else { return .None }
+    let .Some(status) = br_u8(raw, mut pos) else { return .None }
+    let .Some(kind) = br_u8(raw, mut pos) else { return .None }
+    if ver != API_VERSION { return .None }
+    if status != API_STATUS_OK {
+        if pos != raw.len() { return .None }
+        return .Some(.Error { status: status })
+    }
+    let resp: ApiResponse = if kind == 1u8 {
+        let .Some(vb) = br_u8(raw, mut pos) else { return .None }
+        if vb > 1u8 { return .None }
+        .Bool { value: vb == 1u8 }
+    } else if kind == 2u8 {
+        let .Some(e) = read_entry(raw, mut pos) else { return .None }
+        .Slot { entry: e }
+    } else if kind == 3u8 {
+        let .Some(nu) = br_u16(raw, mut pos) else { return .None }
+        let n: u64 = nu.to_u64()
+        if n > 512u64 { return .None }
+        let es: Vec<ApiSlotEntry> = Vec.with_capacity<ApiSlotEntry>(n)
+        for _i in 0u64..n {
+            let .Some(e) = read_entry(raw, mut pos) else { return .None }
+            es.push(e)
+        }
+        .Entries { entries: move es }
+    } else if kind == 4u8 {
+        let .Some(p) = br_u8(raw, mut pos) else { return .None }
+        let .Some(w) = br_u8(raw, mut pos) else { return .None }
+        let .Some(f) = br_u8(raw, mut pos) else { return .None }
+        let .Some(g) = br_u8(raw, mut pos) else { return .None }
+        let .Some(pt) = tri_from_u8(p) else { return .None }
+        let .Some(wt) = tri_from_u8(w) else { return .None }
+        let .Some(ft) = tri_from_u8(f) else { return .None }
+        let .Some(gt) = tri_from_u8(g) else { return .None }
+        let .Some(fb) = br_i32(raw, mut pos) else { return .None }
+        let .Some(lb) = br_i32(raw, mut pos) else { return .None }
+        let .Some(bits) = br_u8(raw, mut pos) else { return .None }
+        .Traits {
+            traits: WearableTraits {
+                piglin_neutral: pt
+                walk_on_snow: wt
+                can_freeze: ft
+                gaze_disguise: gt
+                fortune_bonus: fb
+                looting_bonus: lb
+                has_glider: (bits & 1u8) != 0u8
+                has_totem: (bits & 2u8) != 0u8
+            }
+        }
+    } else if kind == 5u8 {
+        let .Some(nu) = br_u16(raw, mut pos) else { return .None }
+        let n: u64 = nu.to_u64()
+        if n > MAX_SLOT_TYPES { return .None }
+        let items: Vec<(u64, u32, u8)> = Vec.with_capacity<(u64, u32, u8)>(n)
+        for _i in 0u64..n {
+            let .Some(h) = br_u64(raw, mut pos) else { return .None }
+            let .Some(a) = br_u32(raw, mut pos) else { return .None }
+            let .Some(d) = br_u8(raw, mut pos) else { return .None }
+            items.push((h, a, d))
+        }
+        .SlotTypes { items: move items }
+    } else {
+        return .None
+    }
+    if pos != raw.len() { return .None }
+    .Some(move resp)
+}
+
+/// Dispatches one `accessories.api@1` IPC call against `holders`, `reg`, `vt`, and `comps`.
+/// `allow_write` MUST be `true` only when the runtime verified the caller holds `.WorldWrite` on the server domain.
+pub fn handle_api_call(
+    mut holders: HolderStore,
+    reg: SlotRegistry,
+    mut vt: ValidatorTable,
+    mut comps: ComponentStore,
+    keep_accessory_inv: bool,
+    caller_mod_slot: u32,
+    allow_write: bool,
+    op: u16,
+    req: [u8],
+) -> Vec<u8> {
+    if req.len() < 1u64 || req.len() > 32_768u64 { return encode_err(API_STATUS_BAD_REQ) }
+    let pos: u64 = 0u64
+    let .Some(ver) = br_u8(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+    if ver != API_VERSION { return encode_err(API_STATUS_BAD_REQ) }
+
+    if op == API_OP_LIST_SLOT_TYPES {
+        if pos != req.len() { return encode_err(API_STATUS_BAD_REQ) }
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + reg.slots.len() * 13u64)
+        b.push_byte(API_VERSION)
+        b.push_byte(API_STATUS_OK)
+        b.push_byte(5u8)
+        b.push_u16_le(reg.slots.len().to_u16())
+        for i in 0u64..reg.slots.len() {
+            b.push_u64_le(reg.slots[i].name_hash)
+            b.push_u32_le(reg.slots[i].amount)
+            b.push_byte(drop_rule_to_u8(reg.slots[i].drop_rule))
+        }
+        return std.bytes.Bytes.into_vec(move b)
+    }
+
+    if op == API_OP_REGISTER_SPEC {
+        if !allow_write { return encode_err(API_STATUS_DENIED) }
+        let .Some(ih) = br_u64(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(dr_b) = br_u8(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(dr) = drop_rule_from_u8(dr_b) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(ms) = br_u16(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(bits) = br_u8(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(snd) = br_u64(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(pb) = br_u8(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(wb) = br_u8(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(fb) = br_u8(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(gb) = br_u8(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(pt) = tri_from_u8(pb) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(wt) = tri_from_u8(wb) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(ft) = tri_from_u8(fb) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(gt) = tri_from_u8(gb) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(fort) = br_i32(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(loot) = br_i32(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        if pos != req.len() || ms > 99u16 || (bits & 0xE0u8) != 0u8 { return encode_err(API_STATUS_BAD_REQ) }
+        let spec: AccessorySpec = AccessorySpec {
+            item_hash: ih
+            owner_mod_slot: caller_mod_slot
+            drop_rule: dr
+            max_stack: ms
+            allow_equip: (bits & 1u8) != 0u8
+            allow_unequip: (bits & 2u8) != 0u8
+            can_equip_from_use: (bits & 4u8) != 0u8
+            can_equip_from_dispenser: (bits & 8u8) != 0u8
+            equip_sound_hash: snd
+            piglin_neutral: pt
+            walk_on_snow: wt
+            can_freeze: ft
+            gaze_disguise: gt
+            fortune_bonus: clamp_i32(fort, -128i32, 128i32).to_i16()
+            looting_bonus: clamp_i32(loot, -128i32, 128i32).to_i16()
+            hide_default_render: (bits & 16u8) != 0u8
+        }
+        return encode_bool(validator_register_spec(mut vt, spec))
+    }
+
+    // All remaining ops begin with a 16-byte entity UUID.
+    let .Some(uhi) = br_u64(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+    let .Some(ulo) = br_u64(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+    let uuid: Uuid128 = Uuid128 { hi: uhi, lo: ulo }
+    let .Some(hi) = holder_store_find(holders, uuid) else {
+        return encode_err(API_STATUS_NOT_FOUND)
+    }
+
+    if op == API_OP_IS_EQUIPPED {
+        let .Some(ih) = br_u64(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        if pos != req.len() { return encode_err(API_STATUS_BAD_REQ) }
+        return encode_bool(holder_is_equipped(holders.holders[hi], ih))
+    }
+    if op == API_OP_GET_EQUIPPED {
+        let .Some(ic) = br_u8(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        if ic > 1u8 || pos != req.len() { return encode_err(API_STATUS_BAD_REQ) }
+        let out: Vec<ApiSlotEntry> = []
+        for ci in 0u64..holders.holders[hi].containers.len() {
+            let sh: u64 = holders.holders[hi].containers[ci].slot_hash
+            for si in 0u64..holders.holders[hi].containers[ci].items.len() {
+                let vis: bool = container_should_render(holders.holders[hi].containers[ci], si)
+                let st: AccessoryStack = holders.holders[hi].containers[ci].items[si]
+                if !stack_is_empty(st) && out.len() < 512u64 {
+                    out.push(ApiSlotEntry { slot_hash: sh, index: si.to_u32(), cosmetic: false, visible: vis, stack: st })
+                }
+                if ic == 1u8 && si < holders.holders[hi].containers[ci].cosmetics.len() {
+                    let cs: AccessoryStack = holders.holders[hi].containers[ci].cosmetics[si]
+                    if !stack_is_empty(cs) && out.len() < 512u64 {
+                        out.push(ApiSlotEntry { slot_hash: sh, index: si.to_u32(), cosmetic: true, visible: vis, stack: cs })
+                    }
+                }
+            }
+        }
+        return encode_entries(out.view_of())
+    }
+    if op == API_OP_GET_SLOT {
+        let .Some(sh) = br_u64(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(idx) = br_u32(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(cb) = br_u8(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        if cb > 1u8 || pos != req.len() { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(ci) = holder_find_container(holders.holders[hi], sh) else { return encode_err(API_STATUS_NOT_FOUND) }
+        let si: u64 = idx.to_u64()
+        if si >= holders.holders[hi].containers[ci].items.len() { return encode_err(API_STATUS_NOT_FOUND) }
+        let st: AccessoryStack = if cb == 1u8 { holders.holders[hi].containers[ci].cosmetics[si] } else { holders.holders[hi].containers[ci].items[si] }
+        let vis: bool = container_should_render(holders.holders[hi].containers[ci], si)
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        b.push_byte(API_VERSION)
+        b.push_byte(API_STATUS_OK)
+        b.push_byte(2u8)
+        put_entry(mut b, ApiSlotEntry { slot_hash: sh, index: idx, cosmetic: cb == 1u8, visible: vis, stack: st })
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    if op == API_OP_SET_SLOT {
+        if !allow_write { return encode_err(API_STATUS_DENIED) }
+        let .Some(sh) = br_u64(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(idx) = br_u32(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(cb) = br_u8(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(new_st) = br_stack(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        if cb > 1u8 || pos != req.len() { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(ci) = holder_find_container(holders.holders[hi], sh) else { return encode_err(API_STATUS_NOT_FOUND) }
+        let si: u64 = idx.to_u64()
+        if si >= holders.holders[hi].containers[ci].items.len() { return encode_err(API_STATUS_NOT_FOUND) }
+        let prev: AccessoryStack = if cb == 1u8 {
+            let p: AccessoryStack = holders.holders[hi].containers[ci].cosmetics[si]
+            holders.holders[hi].containers[ci].cosmetics[si] = new_st
+            p
+        } else {
+            let p: AccessoryStack = holders.holders[hi].containers[ci].items[si]
+            holders.holders[hi].containers[ci].items[si] = new_st
+            p
+        }
+        holders.holders[hi].rev += 1u64
+        holders.holders[hi].dirty = true
+        let vis: bool = container_should_render(holders.holders[hi].containers[ci], si)
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        b.push_byte(API_VERSION)
+        b.push_byte(API_STATUS_OK)
+        b.push_byte(2u8)
+        put_entry(mut b, ApiSlotEntry { slot_hash: sh, index: idx, cosmetic: cb == 1u8, visible: vis, stack: prev })
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    if op == API_OP_ADD_SLOT_MODIFIER {
+        if !allow_write { return encode_err(API_STATUS_DENIED) }
+        let .Some(sh) = br_u64(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(mid) = br_str(req, mut pos, 128u64) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(ab) = br_u64(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(ob) = br_u8(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(aop) = attr_op_from_u8(ob) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(pb) = br_u8(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        if pb > 1u8 || pos != req.len() { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(ci) = holder_find_container(holders.holders[hi], sh) else { return encode_err(API_STATUS_NOT_FOUND) }
+        let evicted: Vec<AccessoryStack> = []
+        if !container_add_modifier(mut holders.holders[hi].containers[ci], mid, f64.from_bits(ab), aop, pb == 1u8, mut evicted) {
+            return encode_err(API_STATUS_BAD_REQ)
+        }
+        holders.holders[hi].rev += 1u64
+        holders.holders[hi].dirty = true
+        let es: Vec<ApiSlotEntry> = []
+        for i in 0u64..evicted.len() {
+            es.push(ApiSlotEntry { slot_hash: sh, index: 0u32, cosmetic: false, visible: true, stack: evicted[i] })
+        }
+        return encode_entries(es.view_of())
+    }
+    if op == API_OP_REMOVE_SLOT_MODIFIER {
+        if !allow_write { return encode_err(API_STATUS_DENIED) }
+        let .Some(sh) = br_u64(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(mh) = br_u64(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        if pos != req.len() { return encode_err(API_STATUS_BAD_REQ) }
+        let .Some(ci) = holder_find_container(holders.holders[hi], sh) else { return encode_err(API_STATUS_NOT_FOUND) }
+        let evicted: Vec<AccessoryStack> = []
+        let removed: bool = container_remove_modifier(mut holders.holders[hi].containers[ci], mh, mut evicted)
+        if !removed { return encode_err(API_STATUS_NOT_FOUND) }
+        holders.holders[hi].rev += 1u64
+        holders.holders[hi].dirty = true
+        let es: Vec<ApiSlotEntry> = []
+        for i in 0u64..evicted.len() {
+            es.push(ApiSlotEntry { slot_hash: sh, index: 0u32, cosmetic: false, visible: true, stack: evicted[i] })
+        }
+        return encode_entries(es.view_of())
+    }
+    if op == API_OP_GET_TRAITS {
+        if pos != req.len() { return encode_err(API_STATUS_BAD_REQ) }
+        let tr: WearableTraits = holder_evaluate_traits(holders.holders[hi], vt)
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+        b.push_byte(API_VERSION)
+        b.push_byte(API_STATUS_OK)
+        b.push_byte(4u8)
+        b.push_byte(tri_to_u8(tr.piglin_neutral))
+        b.push_byte(tri_to_u8(tr.walk_on_snow))
+        b.push_byte(tri_to_u8(tr.can_freeze))
+        b.push_byte(tri_to_u8(tr.gaze_disguise))
+        bw_put_i32(mut b, tr.fortune_bonus)
+        bw_put_i32(mut b, tr.looting_bonus)
+        let bits: u8 = (if tr.has_glider { 1u8 } else { 0u8 }) | (if tr.has_totem { 2u8 } else { 0u8 })
+        b.push_byte(bits)
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    if op == API_OP_EXTRACT_DEATH_DROPS {
+        if !allow_write { return encode_err(API_STATUS_DENIED) }
+        let .Some(kb) = br_u8(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        if kb > 1u8 || pos != req.len() { return encode_err(API_STATUS_BAD_REQ) }
+        let keep_inv: bool = kb == 1u8 || keep_accessory_inv
+        let extracted: Vec<ApiSlotEntry> = []
+        let mutated: bool = false
+        for ci in 0u64..holders.holders[hi].containers.len() {
+            let sh: u64 = holders.holders[hi].containers[ci].slot_hash
+            let slot_rule: DropRule = match registry_find_slot(reg, sh) {
+                .Some(ri) => reg.slots[ri].drop_rule,
+                .None => .Default,
+            }
+            for si in 0u64..holders.holders[hi].containers[ci].items.len() {
+                let vis: bool = container_should_render(holders.holders[hi].containers[ci], si)
+                let st: AccessoryStack = holders.holders[hi].containers[ci].items[si]
+                if !stack_is_empty(st) && !stack_is_meta_unresolved(st) {
+                    let rule: DropRule = if slot_rule == .Default {
+                        match validator_find_spec(vt, st.item_hash) {
+                            .Some(sp) => sp.drop_rule,
+                            .None => .Default,
+                        }
+                    } else {
+                        slot_rule
+                    }
+                    if rule == .Drop || (rule == .Default && !keep_inv && !stack_has_vanishing_curse(st)) {
+                        extracted.push(ApiSlotEntry { slot_hash: sh, index: si.to_u32(), cosmetic: false, visible: vis, stack: st })
+                        holders.holders[hi].containers[ci].items[si] = stack_empty()
+                        mutated = true
+                    } else if rule == .Destroy || (rule == .Default && !keep_inv && stack_has_vanishing_curse(st)) {
+                        holders.holders[hi].containers[ci].items[si] = stack_empty()
+                        mutated = true
+                    }
+                }
+                if si < holders.holders[hi].containers[ci].cosmetics.len() {
+                    let cs: AccessoryStack = holders.holders[hi].containers[ci].cosmetics[si]
+                    if !stack_is_empty(cs) && !stack_is_meta_unresolved(cs) {
+                        if slot_rule == .Drop || (slot_rule == .Default && !keep_inv && !stack_has_vanishing_curse(cs)) {
+                            extracted.push(ApiSlotEntry { slot_hash: sh, index: si.to_u32(), cosmetic: true, visible: vis, stack: cs })
+                            holders.holders[hi].containers[ci].cosmetics[si] = stack_empty()
+                            mutated = true
+                        } else if slot_rule == .Destroy || (slot_rule == .Default && !keep_inv && stack_has_vanishing_curse(cs)) {
+                            holders.holders[hi].containers[ci].cosmetics[si] = stack_empty()
+                            mutated = true
+                        }
+                    }
+                }
+            }
+        }
+        let _ = comps.next_id
+        if mutated {
+            holders.holders[hi].rev += 1u64
+            holders.holders[hi].dirty = true
+        }
+        return encode_entries(extracted.view_of())
+    }
+    if op == API_OP_RESTORE_SLOTS {
+        if !allow_write { return encode_err(API_STATUS_DENIED) }
+        let .Some(nu) = br_u16(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        let n: u64 = nu.to_u64()
+        if n > 256u64 { return encode_err(API_STATUS_BAD_REQ) }
+        let incoming: Vec<ApiSlotEntry> = Vec.with_capacity<ApiSlotEntry>(n)
+        for _i in 0u64..n {
+            let .Some(e) = read_entry(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+            incoming.push(e)
+        }
+        if pos != req.len() { return encode_err(API_STATUS_BAD_REQ) }
+        let overflow: Vec<ApiSlotEntry> = []
+        let mutated: bool = false
+        for i in 0u64..incoming.len() {
+            let e: ApiSlotEntry = incoming[i]
+            if stack_is_empty(e.stack) { continue }
+            let placed: bool = false
+            if holder_find_container(holders.holders[hi], e.slot_hash) is .Some(ci) {
+                let si: u64 = e.index.to_u64()
+                if si < holders.holders[hi].containers[ci].items.len() {
+                    if e.cosmetic {
+                        if stack_is_empty(holders.holders[hi].containers[ci].cosmetics[si]) {
+                            holders.holders[hi].containers[ci].cosmetics[si] = e.stack
+                            placed = true
+                            mutated = true
+                        }
+                    } else if stack_is_empty(holders.holders[hi].containers[ci].items[si]) {
+                        holders.holders[hi].containers[ci].items[si] = e.stack
+                        placed = true
+                        mutated = true
+                    }
+                }
+            }
+            if !placed { overflow.push(e) }
+        }
+        if mutated {
+            holders.holders[hi].rev += 1u64
+            holders.holders[hi].dirty = true
+        }
+        return encode_entries(overflow.view_of())
+    }
+
+    encode_err(API_STATUS_BAD_REQ)
+}

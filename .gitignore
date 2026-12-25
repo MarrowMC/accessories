@@ -1,0 +1,13 @@
+.blood/
+.toolchain/
+.marrow/
+dist/
+out/
+*.clot
+*.bmod
+*.bmod.dll
+*.bmod.so
+*.bmod.dylib
+*.marrow
+marrow.lock
+generated_dispatch.blood

@@ -1,0 +1,1308 @@
+namespace accessories
+
+// Core data types, constants, stack flags, validation responses, and
+// zero-allocation helpers for the unofficial Marrow port of Accessories.
+
+/// Canonical mod identifier used in manifests, configs, and `.msav` envelopes.
+pub const MOD_ID: str = "accessories"
+
+/// Unique-slot namespace for upstream built-in cosmetic armor/mount-equipment slots.
+pub const COSMETIC_NS: str = "accessories_cosmetics"
+
+/// `MarrowScreen` ID for the primary `AccessoriesScreen` v2 (`"AC"`).
+pub const ACCESSORIES_SCREEN_ID: u16 = 0x4143u16
+
+/// `MarrowScreen` ID for the native `ConfigScreen` (`"AD"`).
+pub const CONFIG_SCREEN_ID: u16 = 0x4144u16
+
+/// Canonical `Net` channel name for client-to-server packets.
+pub const NET_CHAN_C2S_NAME: str = "accessories:c2s"
+
+/// Canonical `Net` channel name for server-to-client packets.
+pub const NET_CHAN_S2C_NAME: str = "accessories:s2c"
+
+/// Invalid/poisoned `MCP1` component metadata sentinel matching `ComponentInternBridge.META_ID_INVALID`.
+pub const META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+
+/// First Blood-owned `MCP1` metadata ID accepted by `WorldWrite.component_intern`.
+pub const META_ID_BLOOD_MIN: u32 = 0x8000_0000u32
+
+/// Maximum vanilla `ItemStack` size in Minecraft `26.4.1`.
+pub const VANILLA_MAX_STACK: u32 = 99u32
+
+/// Default maximum stack size for an equipped accessory slot (`Accessory.maxStackSize`).
+pub const DEFAULT_ACCESSORY_MAX_STACK: u32 = 1u32
+
+/// Hard cap on slots inside one `SlotContainer` after modifiers (prevents unbounded allocation).
+pub const MAX_SLOTS_PER_TYPE: u32 = 64u32
+
+/// Hard cap on registered `SlotType` entries.
+pub const MAX_SLOT_TYPES: u64 = 128u64
+
+/// Hard cap on registered `SlotGroup` entries.
+pub const MAX_SLOT_GROUPS: u64 = 64u64
+
+/// Hard cap on modifiers attached to a single `SlotContainer`.
+pub const MAX_MODIFIERS_PER_SLOT: u64 = 64u64
+
+/// Hard cap on nested accessories inside one `AccessoryNestContainerContents`.
+pub const MAX_NESTED_ACCESSORIES: u64 = 16u64
+
+/// Hard cap on nesting recursion depth.
+pub const MAX_NEST_DEPTH: u32 = 4u32
+
+/// Hard cap on entity holders tracked in memory in one world.
+pub const MAX_ENTITY_HOLDERS: u64 = 4096u64
+
+/// Hard cap on attribute modifiers inside one `AccessoryItemAttributeModifiers` component.
+pub const MAX_COMP_ATTRIBUTES: u64 = 32u64
+
+/// Hard cap on mob effects inside one `AccessoryMobEffectsComponent`.
+pub const MAX_COMP_EFFECTS: u64 = 16u64
+
+/// Hard cap on slot override names inside one `AccessorySlotValidationComponent`.
+pub const MAX_COMP_SLOT_OVERRIDES: u64 = 32u64
+
+/// Vanilla player inventory slot count (`0..8` hotbar, `9..35` main, `36..39` armor, `40` offhand).
+pub const PLAYER_INV_SLOTS: u64 = 41u64
+
+/// Vanilla player inventory slot index for boots (`EquipmentSlot.FEET`).
+pub const INV_SLOT_FEET: u16 = 36u16
+
+/// Vanilla player inventory slot index for leggings (`EquipmentSlot.LEGS`).
+pub const INV_SLOT_LEGS: u16 = 37u16
+
+/// Vanilla player inventory slot index for chestplate (`EquipmentSlot.CHEST`).
+pub const INV_SLOT_CHEST: u16 = 38u16
+
+/// Vanilla player inventory slot index for helmet (`EquipmentSlot.HEAD`).
+pub const INV_SLOT_HEAD: u16 = 39u16
+
+/// Vanilla player inventory slot index for offhand (`EquipmentSlot.OFFHAND`).
+pub const INV_SLOT_OFFHAND: u16 = 40u16
+
+/// Number of input slots in the 2x2 player crafting grid inside `AccessoriesScreen`.
+pub const CRAFT_GRID_SLOTS: u64 = 4u64
+
+/// Default vanilla player entity interaction reach in blocks (used for non-op target checks).
+pub const DEFAULT_ENTITY_REACH: f64 = 4.5f64
+
+/// Minimum permission level required for privileged `/accessories` server commands (`LEVEL_GAMEMASTERS`).
+pub const CMD_PERM_GAMEMASTER: u32 = 2u32
+
+/// Minimum permission level allowing editing any entity's accessories (`LEVEL_ADMINS`).
+pub const CMD_PERM_ADMIN: u32 = 3u32
+
+/// Default base slot names (`AccessoriesBaseData`).
+pub const SLOT_ANKLET: str = "anklet"
+/// Default `back` slot name.
+pub const SLOT_BACK: str = "back"
+/// Default `belt` slot name.
+pub const SLOT_BELT: str = "belt"
+/// Default `cape` slot name.
+pub const SLOT_CAPE: str = "cape"
+/// Default `charm` slot name.
+pub const SLOT_CHARM: str = "charm"
+/// Default `face` slot name.
+pub const SLOT_FACE: str = "face"
+/// Default `hand` slot name.
+pub const SLOT_HAND: str = "hand"
+/// Default `hat` slot name.
+pub const SLOT_HAT: str = "hat"
+/// Default `necklace` slot name.
+pub const SLOT_NECKLACE: str = "necklace"
+/// Default `ring` slot name.
+pub const SLOT_RING: str = "ring"
+/// Default `shoes` slot name.
+pub const SLOT_SHOES: str = "shoes"
+/// Default `wrist` slot name.
+pub const SLOT_WRIST: str = "wrist"
+/// Wildcard slot token accepted by tags, components, and config lists (never a concrete slot).
+pub const SLOT_ANY: str = "any"
+
+/// Built-in unique cosmetic helmet slot name (`ArmorSlotTypes`).
+pub const SLOT_COSMETIC_HEAD: str = "accessories_cosmetics:head"
+/// Built-in unique cosmetic chestplate slot name.
+pub const SLOT_COSMETIC_CHEST: str = "accessories_cosmetics:chest"
+/// Built-in unique cosmetic leggings slot name.
+pub const SLOT_COSMETIC_LEGS: str = "accessories_cosmetics:legs"
+/// Built-in unique cosmetic boots slot name.
+pub const SLOT_COSMETIC_FEET: str = "accessories_cosmetics:feet"
+/// Built-in unique cosmetic animal body armor slot name.
+pub const SLOT_COSMETIC_ANIMAL_BODY: str = "accessories_cosmetics:animal_body"
+/// Built-in unique cosmetic saddle slot name.
+pub const SLOT_COSMETIC_SADDLE: str = "accessories_cosmetics:saddle"
+
+/// Default slot group names (`AccessoriesBaseData`).
+pub const GROUP_MISC: str = "misc"
+/// Default `head` group name.
+pub const GROUP_HEAD: str = "head"
+/// Default `chest` group name.
+pub const GROUP_CHEST: str = "chest"
+/// Default `arm` group name.
+pub const GROUP_ARM: str = "arm"
+/// Default `leg` group name.
+pub const GROUP_LEG: str = "leg"
+/// Default `feet` group name.
+pub const GROUP_FEET: str = "feet"
+/// Fallback `unsorted` group name.
+pub const GROUP_UNSORTED: str = "unsorted"
+
+/// Default fallback empty-slot icon identifier.
+pub const EMPTY_SLOT_ICON: str = "accessories:container/slot/empty"
+/// Default fallback group icon identifier.
+pub const UNKNOWN_GROUP_ICON: str = "accessories:container/slot/group/unknown"
+
+/// Built-in validator identifiers (`AccessoriesBaseData` + `VanillaItemPredicates`).
+pub const PRED_ALL: str = "accessories:all"
+/// Validator that rejects every item.
+pub const PRED_NONE: str = "accessories:none"
+/// Validator checking `#accessories:<slot>` (or `#<ns>:<name>`) and `#accessories:any`.
+pub const PRED_TAG: str = "accessories:tag"
+/// Validator checking `accessories:attributes` entries with `used_in_slot_validation = true`.
+pub const PRED_ATTRIBUTE: str = "accessories:attribute"
+/// Validator checking `accessories:slot_validation` component overrides.
+pub const PRED_COMPONENT: str = "accessories:component"
+/// Validator checking `DataComponents.GLIDER` against `contentOptions` and `#accessories:valid_glider_equip`.
+pub const PRED_ELYTRA: str = "accessories:elytra_item"
+/// Validator checking `DataComponents.DEATH_PROTECTION` against `contentOptions` and `#accessories:valid_totem_equip`.
+pub const PRED_TOTEM: str = "accessories:totem_item"
+/// Validator checking banner items against `contentOptions.allowBannerEquip` and `validBannerSlots`.
+pub const PRED_BANNER: str = "accessories:banner_item"
+/// Validator checking registered entity-based predicate rules.
+pub const PRED_ENTITY_BASED: str = "accessories:entity_based"
+
+/// `AccessoryStack.flags`: render enchantment glint.
+pub const STACK_FLAG_GLINT: u16 = 1u16 << 0u16
+/// `AccessoryStack.flags`: item carries `minecraft:binding_curse` (`PREVENT_ARMOR_CHANGE`).
+pub const STACK_FLAG_BINDING_CURSE: u16 = 1u16 << 1u16
+/// `AccessoryStack.flags`: item carries `minecraft:vanishing_curse` (`PREVENT_EQUIPMENT_DROP`).
+pub const STACK_FLAG_VANISHING_CURSE: u16 = 1u16 << 2u16
+/// `AccessoryStack.flags`: item is a banner (`#minecraft:banners` / `BannerItem`).
+pub const STACK_FLAG_BANNER: u16 = 1u16 << 3u16
+/// `AccessoryStack.flags`: item has `DataComponents.GLIDER` (e.g. `minecraft:elytra`).
+pub const STACK_FLAG_GLIDER: u16 = 1u16 << 4u16
+/// `AccessoryStack.flags`: item has `DataComponents.DEATH_PROTECTION` (e.g. `minecraft:totem_of_undying`).
+pub const STACK_FLAG_DEATH_PROTECTION: u16 = 1u16 << 5u16
+/// `AccessoryStack.flags`: item is in `#minecraft:piglin_safe_armor`.
+pub const STACK_FLAG_PIGLIN_SAFE: u16 = 1u16 << 6u16
+/// `AccessoryStack.flags`: item is in `#minecraft:freeze_immune_wearables`.
+pub const STACK_FLAG_FREEZE_IMMUNE: u16 = 1u16 << 7u16
+/// `AccessoryStack.flags`: item is in `#minecraft:gaze_disguise_equipment`.
+pub const STACK_FLAG_GAZE_DISGUISE: u16 = 1u16 << 8u16
+/// `AccessoryStack.flags`: item is unbreakable.
+pub const STACK_FLAG_UNBREAKABLE: u16 = 1u16 << 9u16
+/// `AccessoryStack.flags`: item has a custom display name.
+pub const STACK_FLAG_CUSTOM_NAME: u16 = 1u16 << 10u16
+/// `AccessoryStack.flags`: item is in `#accessories:valid_glider_equip`.
+pub const STACK_FLAG_TAG_GLIDER: u16 = 1u16 << 11u16
+/// `AccessoryStack.flags`: item is in `#accessories:valid_totem_equip`.
+pub const STACK_FLAG_TAG_TOTEM: u16 = 1u16 << 12u16
+/// `AccessoryStack.flags`: item is in `#accessories:any` or `#accessories:all`.
+pub const STACK_FLAG_TAG_ANY: u16 = 1u16 << 13u16
+/// `AccessoryStack.flags`: JVM-originated `meta_id` loaded from a prior session without `MCP1` bytes (locked from lossy extraction until `GAP-ACC-08`).
+pub const STACK_FLAG_META_UNRESOLVED: u16 = 1u16 << 14u16
+/// Bitmask of all assigned `STACK_FLAG_*` bits.
+pub const STACK_FLAG_MASK: u16 = 0x7FFFu16
+
+/// Widget variant value for the paginated accessory slot layout.
+pub const WIDGET_PAGINATED: u8 = 1u8
+/// Widget variant value for the scrollable accessory slot layout (upstream default).
+pub const WIDGET_SCROLLABLE: u8 = 2u8
+
+/// 128-bit persistent entity or player UUID.
+@derive(Copy, Eq)
+pub struct Uuid128 {
+    /// Most-significant 64 bits.
+    pub hi: u64
+    /// Least-significant 64 bits.
+    pub lo: u64
+}
+
+/// Returns a zeroed `Uuid128`.
+@budget(max_heap_allocs: 0)
+pub fn uuid_zero() -> Uuid128 {
+    Uuid128 { hi: 0u64, lo: 0u64 }
+}
+
+/// Returns `true` when both halves of `u` are zero.
+@budget(max_heap_allocs: 0)
+pub fn uuid_is_zero(u: Uuid128) -> bool {
+    u.hi == 0u64 && u.lo == 0u64
+}
+
+/// Three-state decision matching upstream `TriState` for extra event hooks.
+@derive(Copy, Eq)
+pub enum TriState {
+    /// Defer to vanilla or the next listener.
+    Default
+    /// Explicitly allow / true.
+    True
+    /// Explicitly deny / false.
+    False
+}
+
+/// Death drop behavior for a slot or equipped accessory (`io.wispforest.accessories.api.events.DropRule`).
+@derive(Copy, Eq)
+pub enum DropRule {
+    /// Follow vanilla `keep_inventory`, `keepAccessoryInventory`, and `Curse of Vanishing`.
+    Default
+    /// Keep the accessory equipped across death and respawn.
+    Keep
+    /// Always drop the accessory on the ground on death.
+    Drop
+    /// Destroy (void) the accessory on death.
+    Destroy
+}
+
+/// Encodes `DropRule` to a stable wire/save byte.
+@budget(max_heap_allocs: 0)
+pub fn drop_rule_to_u8(r: DropRule) -> u8 {
+    match r {
+        .Default => 0u8,
+        .Keep => 1u8,
+        .Drop => 2u8,
+        .Destroy => 3u8,
+    }
+}
+
+/// Decodes `DropRule` from a wire/save byte.
+@budget(max_heap_allocs: 0)
+pub fn drop_rule_from_u8(v: u8) -> Option<DropRule> {
+    if v == 0u8 { .Some(.Default) }
+    else if v == 1u8 { .Some(.Keep) }
+    else if v == 2u8 { .Some(.Drop) }
+    else if v == 3u8 { .Some(.Destroy) }
+    else { .None }
+}
+
+/// Returns the canonical uppercase name of `r`.
+@budget(max_heap_allocs: 0)
+pub fn drop_rule_name(r: DropRule) -> str {
+    match r {
+        .Default => "DEFAULT",
+        .Keep => "KEEP",
+        .Drop => "DROP",
+        .Destroy => "DESTROY",
+    }
+}
+
+/// Parses a case-insensitive `DropRule` name.
+pub fn drop_rule_parse(s: str) -> Option<DropRule> {
+    if eq_ascii_ci(s, "default") { .Some(.Default) }
+    else if eq_ascii_ci(s, "keep") { .Some(.Keep) }
+    else if eq_ascii_ci(s, "drop") { .Some(.Drop) }
+    else if eq_ascii_ci(s, "destroy") { .Some(.Destroy) }
+    else { .None }
+}
+
+/// Slot amount merge operation in `data/<ns>/accessories/slot/*.json` (`OperationType`).
+@derive(Copy, Eq)
+pub enum OperationType {
+    /// Replace the slot's base amount.
+    Set
+    /// Add to the slot's offset amount.
+    Add
+    /// Subtract from the slot's offset amount.
+    Sub
+}
+
+/// Parses a case-insensitive `OperationType` name.
+pub fn operation_type_parse(s: str) -> Option<OperationType> {
+    if eq_ascii_ci(s, "set") { .Some(.Set) }
+    else if eq_ascii_ci(s, "add") { .Some(.Add) }
+    else if eq_ascii_ci(s, "sub") { .Some(.Sub) }
+    else { .None }
+}
+
+/// Unique-slot strictness level (`io.wispforest.accessories.impl.slot.StrictMode`).
+@derive(Copy, Eq)
+pub enum StrictMode {
+    /// Datapacks may append validators and bind the slot to entities.
+    None
+    /// Datapacks cannot alter validators, but may bind the slot to entities.
+    Partial
+    /// Datapacks can neither alter validators nor bind the slot to entities.
+    Full
+}
+
+/// Encodes `StrictMode` to a stable byte.
+@budget(max_heap_allocs: 0)
+pub fn strict_mode_to_u8(m: StrictMode) -> u8 {
+    match m {
+        .None => 0u8,
+        .Partial => 1u8,
+        .Full => 2u8,
+    }
+}
+
+/// Decodes `StrictMode` from a stable byte.
+@budget(max_heap_allocs: 0)
+pub fn strict_mode_from_u8(v: u8) -> Option<StrictMode> {
+    if v == 0u8 { .Some(.None) }
+    else if v == 1u8 { .Some(.Partial) }
+    else if v == 2u8 { .Some(.Full) }
+    else { .None }
+}
+
+/// Right-click quick-equip crouch requirement (`PlayerEquipControl`).
+@derive(Copy, Eq)
+pub enum PlayerEquipControl {
+    /// Quick-equip only while sneaking.
+    MustCrouch
+    /// Quick-equip only while not sneaking (upstream default).
+    MustNotCrouch
+    /// Disable right-click quick-equip from hand.
+    Disabled
+}
+
+/// Encodes `PlayerEquipControl` to a stable byte.
+@budget(max_heap_allocs: 0)
+pub fn equip_control_to_u8(c: PlayerEquipControl) -> u8 {
+    match c {
+        .MustCrouch => 0u8,
+        .MustNotCrouch => 1u8,
+        .Disabled => 2u8,
+    }
+}
+
+/// Decodes `PlayerEquipControl` from a stable byte.
+@budget(max_heap_allocs: 0)
+pub fn equip_control_from_u8(v: u8) -> Option<PlayerEquipControl> {
+    if v == 0u8 { .Some(.MustCrouch) }
+    else if v == 1u8 { .Some(.MustNotCrouch) }
+    else if v == 2u8 { .Some(.Disabled) }
+    else { .None }
+}
+
+/// Returns the canonical config string for `c`.
+@budget(max_heap_allocs: 0)
+pub fn equip_control_name(c: PlayerEquipControl) -> str {
+    match c {
+        .MustCrouch => "MUST_CROUCH",
+        .MustNotCrouch => "MUST_NOT_CROUCH",
+        .Disabled => "DISABLED",
+    }
+}
+
+/// Parses a `PlayerEquipControl` config string.
+pub fn equip_control_parse(s: str) -> PlayerEquipControl {
+    if eq_ascii_ci(s, "must_crouch") { .MustCrouch }
+    else if eq_ascii_ci(s, "disabled") { .Disabled }
+    else { .MustNotCrouch }
+}
+
+/// Verbosity of equip/unequip reasoning lines inside slot tooltips (`TooltipInfoType`).
+@derive(Copy, Eq)
+pub enum TooltipInfoType {
+    /// Show all reasoning entries (valid, invalid, and irrelevant).
+    All
+    /// Show detailed reasoning entries.
+    Advanced
+    /// Show concise reasoning (upstream default).
+    Basic
+    /// Hide equip-check reasoning lines.
+    Disabled
+}
+
+/// Encodes `TooltipInfoType` to a byte (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn tooltip_info_to_u8(t: TooltipInfoType) -> u8 {
+    match t {
+        .All => 0u8,
+        .Advanced => 1u8,
+        .Basic => 2u8,
+        .Disabled => 3u8,
+    }
+}
+
+/// Decodes `TooltipInfoType` from a byte (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn tooltip_info_from_u8(v: u8) -> TooltipInfoType {
+    if v == 0u8 { .All }
+    else if v == 1u8 { .Advanced }
+    else if v == 3u8 { .Disabled }
+    else { .Basic }
+}
+
+/// Returns the canonical config name for `t`.
+@budget(max_heap_allocs: 0)
+pub fn tooltip_info_name(t: TooltipInfoType) -> str {
+    match t {
+        .All => "ALL",
+        .Advanced => "ADVANCED",
+        .Basic => "BASIC",
+        .Disabled => "DISABLED",
+    }
+}
+
+/// Parses a `TooltipInfoType` config string.
+pub fn tooltip_info_parse(s: str) -> TooltipInfoType {
+    if eq_ascii_ci(s, "all") { .All }
+    else if eq_ascii_ci(s, "advanced") { .Advanced }
+    else if eq_ascii_ci(s, "disabled") { .Disabled }
+    else { .Basic }
+}
+
+/// Target filter for `clientOptions.disabledDefaultRenders` (`TargetType`).
+@derive(Copy, Eq)
+pub enum TargetType {
+    /// Disable default rendering for both items and blocks.
+    All
+    /// Disable default rendering for non-block items only.
+    Item
+    /// Disable default rendering for block items only.
+    Block
+}
+
+/// Returns the canonical config name for `t`.
+@budget(max_heap_allocs: 0)
+pub fn target_type_name(t: TargetType) -> str {
+    match t {
+        .All => "ALL",
+        .Item => "ITEM",
+        .Block => "BLOCK",
+    }
+}
+
+/// Parses a `TargetType` config string.
+pub fn target_type_parse(s: str) -> TargetType {
+    if eq_ascii_ci(s, "item") { .Item }
+    else if eq_ascii_ci(s, "block") { .Block }
+    else { .All }
+}
+
+/// Attribute modifier operation matching Minecraft's `AttributeModifier.Operation`.
+@derive(Copy, Eq)
+pub enum AttrOp {
+    /// `add_value` (`base += amount`).
+    AddValue
+    /// `add_multiplied_base` (`total += orig_base * amount`).
+    AddMultipliedBase
+    /// `add_multiplied_total` (`total *= 1 + amount` for entity attrs; `*= amount` in upstream `AccessoriesContainerImpl`).
+    AddMultipliedTotal
+}
+
+/// Encodes `AttrOp` to a stable byte.
+@budget(max_heap_allocs: 0)
+pub fn attr_op_to_u8(op: AttrOp) -> u8 {
+    match op {
+        .AddValue => 0u8,
+        .AddMultipliedBase => 1u8,
+        .AddMultipliedTotal => 2u8,
+    }
+}
+
+/// Decodes `AttrOp` from a stable byte.
+@budget(max_heap_allocs: 0)
+pub fn attr_op_from_u8(v: u8) -> Option<AttrOp> {
+    if v == 0u8 { .Some(.AddValue) }
+    else if v == 1u8 { .Some(.AddMultipliedBase) }
+    else if v == 2u8 { .Some(.AddMultipliedTotal) }
+    else { .None }
+}
+
+/// Parses Minecraft's serialized `AttributeModifier.Operation` name.
+pub fn attr_op_parse(s: str) -> Option<AttrOp> {
+    if eq_ascii_ci(s, "add_value") { .Some(.AddValue) }
+    else if eq_ascii_ci(s, "add_multiplied_base") { .Some(.AddMultipliedBase) }
+    else if eq_ascii_ci(s, "add_multiplied_total") { .Some(.AddMultipliedTotal) }
+    else { .None }
+}
+
+/// Returns Minecraft's serialized `AttributeModifier.Operation` name.
+@budget(max_heap_allocs: 0)
+pub fn attr_op_name(op: AttrOp) -> str {
+    match op {
+        .AddValue => "add_value",
+        .AddMultipliedBase => "add_multiplied_base",
+        .AddMultipliedTotal => "add_multiplied_total",
+    }
+}
+
+/// Compact, copyable item stack stored in accessory containers, sessions, and snapshots.
+///
+/// Zero heap pointers so validation, click-conservation, and tick scans run with
+/// `@budget(max_heap_allocs: 0)`.
+@derive(Copy, Eq)
+pub struct AccessoryStack {
+    /// Canonical `xxh64("ns:path", 0)` item registry hash (`0` when empty).
+    pub item_hash: u64
+    /// Interned `MCP1` component metadata ID (`0` when unpatched; never `META_ID_INVALID` for valid stacks).
+    pub meta_id: u32
+    /// Stack quantity (`0` when empty, `1..=99` when non-empty).
+    pub count: u32
+    /// Current durability damage (`0` when undamaged).
+    pub damage: u32
+    /// Maximum durability (`0` when non-damageable).
+    pub max_damage: u32
+    /// Optional ID referencing an `AccessoryComponents` entry in `ComponentStore` (`0` when absent).
+    pub comp_id: u32
+    /// Item's own maximum stack size (`1..=99`, default `64`).
+    pub max_stack: u16
+    /// Bitmask of `STACK_FLAG_*` properties captured from host metadata and tags.
+    pub flags: u16
+    /// Vanilla `marrow.ITEM_EQUIP_*` slot code (`0` = none, `1..=6` = head/chest/legs/feet/body/saddle).
+    pub equip_slot: u8
+}
+
+/// Returns an empty `AccessoryStack`.
+@budget(max_heap_allocs: 0)
+pub fn stack_empty() -> AccessoryStack {
+    AccessoryStack {
+        item_hash: 0u64
+        meta_id: 0u32
+        count: 0u32
+        damage: 0u32
+        max_damage: 0u32
+        comp_id: 0u32
+        max_stack: 64u16
+        flags: 0u16
+        equip_slot: 0u8
+    }
+}
+
+/// Constructs a simple unpatched `AccessoryStack`.
+@budget(max_heap_allocs: 0)
+pub fn stack_of(item_hash: u64, count: u32, max_stack: u16) -> AccessoryStack {
+    if item_hash == 0u64 || count == 0u32 {
+        return stack_empty()
+    }
+    let ms: u16 = if max_stack == 0u16 { 64u16 } else if max_stack > 99u16 { 99u16 } else { max_stack }
+    AccessoryStack {
+        item_hash: item_hash
+        meta_id: 0u32
+        count: count
+        damage: 0u32
+        max_damage: 0u32
+        comp_id: 0u32
+        max_stack: ms
+        flags: 0u16
+        equip_slot: 0u8
+    }
+}
+
+/// Returns `true` when `s` is empty (`item_hash == 0` or `count == 0`).
+@budget(max_heap_allocs: 0)
+pub fn stack_is_empty(s: AccessoryStack) -> bool {
+    s.item_hash == 0u64 || s.count == 0u32
+}
+
+/// Returns `true` when `s` carries `META_ID_INVALID` or invalid bounds.
+@budget(max_heap_allocs: 0)
+pub fn stack_is_poisoned(s: AccessoryStack) -> bool {
+    !stack_is_empty(s) && (s.meta_id == META_ID_INVALID || s.count > VANILLA_MAX_STACK)
+}
+
+/// Returns a normalized copy of `s` (collapsing empty stacks to `stack_empty()`).
+@budget(max_heap_allocs: 0)
+pub fn stack_norm(s: AccessoryStack) -> AccessoryStack {
+    if s.item_hash == 0u64 || s.count == 0u32 {
+        return stack_empty()
+    }
+    let ms: u16 = if s.max_stack == 0u16 { 64u16 } else if s.max_stack > 99u16 { 99u16 } else { s.max_stack }
+    let out: AccessoryStack = s
+    out.max_stack = ms
+    out.flags = s.flags & STACK_FLAG_MASK
+    out
+}
+
+/// Returns a copy of `s` with `count` replaced (collapsing `0` to `stack_empty()`).
+@budget(max_heap_allocs: 0)
+pub fn stack_with_count(s: AccessoryStack, count: u32) -> AccessoryStack {
+    if s.item_hash == 0u64 || count == 0u32 {
+        return stack_empty()
+    }
+    let out: AccessoryStack = s
+    out.count = count
+    out
+}
+
+/// Returns `true` when two non-empty stacks represent the exact same item and components.
+@budget(max_heap_allocs: 0)
+pub fn stack_same_item_components(a: AccessoryStack, b: AccessoryStack) -> bool {
+    if stack_is_empty(a) || stack_is_empty(b) {
+        return false
+    }
+    if a.meta_id == META_ID_INVALID || b.meta_id == META_ID_INVALID {
+        return false
+    }
+    a.item_hash == b.item_hash
+        && a.meta_id == b.meta_id
+        && a.comp_id == b.comp_id
+        && a.damage == b.damage
+        && (a.flags & STACK_FLAG_META_UNRESOLVED) == 0u16
+        && (b.flags & STACK_FLAG_META_UNRESOLVED) == 0u16
+}
+
+/// Returns `true` when `s` has `Curse of Binding` (`PREVENT_ARMOR_CHANGE`).
+@budget(max_heap_allocs: 0)
+pub fn stack_has_binding_curse(s: AccessoryStack) -> bool {
+    !stack_is_empty(s) && (s.flags & STACK_FLAG_BINDING_CURSE) != 0u16
+}
+
+/// Returns `true` when `s` has `Curse of Vanishing` (`PREVENT_EQUIPMENT_DROP`).
+@budget(max_heap_allocs: 0)
+pub fn stack_has_vanishing_curse(s: AccessoryStack) -> bool {
+    !stack_is_empty(s) && (s.flags & STACK_FLAG_VANISHING_CURSE) != 0u16
+}
+
+/// Returns `true` when `s` carries a prior-session JVM `meta_id` without saved `MCP1` bytes.
+@budget(max_heap_allocs: 0)
+pub fn stack_is_meta_unresolved(s: AccessoryStack) -> bool {
+    !stack_is_empty(s) && (s.flags & STACK_FLAG_META_UNRESOLVED) != 0u16
+}
+
+/// Folds a 64-bit `xxh64("ns:path", 0)` into Marrow's 28-bit `ResourceKey` ID (matches `HostCoreRuntime.foldResourceId28`).
+@budget(max_heap_allocs: 0)
+pub fn fold_resource_id28(id_hash: u64) -> u32 {
+    let raw: u32 = ((id_hash ^ (id_hash >> 28u64)) & 0x0FFF_FFFFu64).to_u32()
+    if raw == 0u32 { 1u32 } else { raw }
+}
+
+/// Converts `s` to a `resource.ResourceKey` suitable for `WorldWrite.drop_item` (preserving `meta_id`).
+@budget(max_heap_allocs: 0)
+pub fn stack_to_drop_key(s: AccessoryStack) -> resource.ResourceKey {
+    if stack_is_empty(s) || s.meta_id == META_ID_INVALID {
+        return resource.key_empty()
+    }
+    if s.meta_id == 0u32 {
+        resource.key_from_bits(s.item_hash)
+    } else {
+        resource.key_new(resource.ResourceKind.Item, fold_resource_id28(s.item_hash), s.meta_id)
+    }
+}
+
+/// Converts `s` to a `marrow.StackHandle` for `WorldWrite.set_player_slot` / `set_carried`.
+@budget(max_heap_allocs: 0)
+pub fn stack_to_handle(s: AccessoryStack) -> marrow.StackHandle {
+    if stack_is_empty(s) {
+        return marrow.stack_handle_empty()
+    }
+    marrow.StackHandle {
+        key: resource.key_from_bits(s.item_hash)
+        amount: s.count.to_i64()
+        aux_val: s.meta_id.to_u64()
+    }
+}
+
+/// Path addressing one accessory slot (optionally inside nested `AccessoryNest` items).
+pub struct SlotPath {
+    /// Slot type name (e.g. `"ring"` or `"accessories_cosmetics:head"`).
+    pub slot_name: str
+    /// Zero-based index inside the slot container.
+    pub index: u32
+    /// True when addressing the cosmetic override slot.
+    pub cosmetic: bool
+    /// Optional inner indices for nested `AccessoryNest` levels.
+    pub inner_indices: Vec<u32>
+}
+
+/// Parses a slot path string such as `"ring/0"`, `"ring/0/cosmetic"`, `"hat"`, or `"accessories_cosmetics:head/0"`.
+pub fn parse_slot_path(raw: str) -> Option<SlotPath> {
+    if raw.is_empty() || raw.len() > 128u64 {
+        return .None
+    }
+    let parts: Vec<str> = raw.split("/")
+    if parts.len() == 0u64 || parts[0u64].is_empty() {
+        return .None
+    }
+    let name: str = parts[0u64].clone()
+    if parts.len() == 1u64 {
+        return .Some(SlotPath { slot_name: move name, index: 0u32, cosmetic: false, inner_indices: [] })
+    }
+    let idx_opt: Option<u64> = try std.num.parse_u64(parts[1u64])
+    let .Some(idx_u64) = idx_opt else { return .None }
+    if idx_u64 >= MAX_SLOTS_PER_TYPE.to_u64() {
+        return .None
+    }
+    let cosmetic: bool = false
+    let inner: Vec<u32> = []
+    let i: u64 = 2u64
+    while i < parts.len() {
+        let p: str = parts[i]
+        if i == 2u64 && eq_ascii_ci(p, "cosmetic") {
+            cosmetic = true
+        } else {
+            if inner.len() >= MAX_NEST_DEPTH.to_u64() {
+                return .None
+            }
+            let iv_opt: Option<u64> = try std.num.parse_u64(p)
+            let .Some(iv) = iv_opt else { return .None }
+            if iv >= MAX_NESTED_ACCESSORIES {
+                return .None
+            }
+            inner.push(iv.to_u32())
+        }
+        i += 1u64
+    }
+    .Some(SlotPath { slot_name: move name, index: idx_u64.to_u32(), cosmetic: cosmetic, inner_indices: move inner })
+}
+
+/// Slot-count modifier attached to a `SlotContainer` (persistent or transient).
+pub struct SlotModifier {
+    /// Namespaced modifier identifier (e.g. `"mymod:extra_ring"`).
+    pub id: str
+    /// `xxh64(id, 0)` for fast lookup.
+    pub id_hash: u64
+    /// Finite modifier amount.
+    pub amount: f64
+    /// Modifier operation.
+    pub op: AttrOp
+    /// Whether this modifier persists in `.msav` across reloads.
+    pub persistent: bool
+}
+
+/// Clones a `SlotModifier`.
+pub fn slot_modifier_clone(m: SlotModifier) -> SlotModifier {
+    SlotModifier {
+        id: m.id.clone()
+        id_hash: m.id_hash
+        amount: m.amount
+        op: m.op
+        persistent: m.persistent
+    }
+}
+
+/// One attribute modifier entry in `AccessoryItemAttributeModifiers` (`accessories:attributes`).
+pub struct CompAttributeEntry {
+    /// Attribute identifier (e.g. `"minecraft:movement_speed"` or `"accessories:ring"`).
+    pub attribute_id: str
+    /// `xxh64(attribute_id, 0)`.
+    pub attribute_hash: u64
+    /// Modifier identifier.
+    pub modifier_id: str
+    /// `xxh64(modifier_id, 0)`.
+    pub modifier_hash: u64
+    /// Modifier value (finite).
+    pub amount: f64
+    /// Modifier operation.
+    pub op: AttrOp
+    /// Target slot name (or `"any"`).
+    pub slot_name: str
+    /// `xxh64(slot_name, 0)`.
+    pub slot_hash: u64
+    /// Whether multiple equipped copies stack with per-slot-suffixed IDs.
+    pub is_stackable: bool
+    /// Whether this modifier qualifies the item under `accessories:attribute`.
+    pub used_in_slot_validation: bool
+}
+
+/// One mob effect entry in `AccessoryMobEffectsComponent` (`accessories:mob_effects`).
+@derive(Copy, Eq)
+pub struct CompMobEffectEntry {
+    /// `xxh64("ns:path", 0)` of the `MobEffect`.
+    pub effect_hash: u64
+    /// Duration in ticks (`-1` for infinite/reapplied while equipped).
+    pub duration_ticks: i32
+    /// Reapply interval in ticks (`>= 1`).
+    pub apply_delay_ticks: u32
+    /// Effect amplifier (`0..=255`).
+    pub amplifier: u8
+    /// Whether to show particles.
+    pub show_particles: bool
+    /// Whether to show HUD icon.
+    pub show_icon: bool
+}
+
+/// `AccessoryStackSettings` (`accessories:stack_settings`).
+@derive(Copy, Eq)
+pub struct StackSettings {
+    /// When true, allow equipping up to the item's own `max_stack`.
+    pub use_stack_size: bool
+    /// Explicit max stack override (`0` when unset, `1..=99` when set).
+    pub size_override: u16
+}
+
+/// Default `StackSettings` (max 1 per accessory slot).
+@budget(max_heap_allocs: 0)
+pub fn stack_settings_default() -> StackSettings {
+    StackSettings { use_stack_size: false, size_override: 0u16 }
+}
+
+/// Full upstream `AccessoriesDataComponents` bundle modeled in Blood.
+pub struct AccessoryComponents {
+    /// Unique non-zero ID inside `ComponentStore`.
+    pub id: u32
+    /// `accessories:slot_validation` allowed slot names (supports `"any"`).
+    pub valid_slots: Vec<str>
+    /// `accessories:slot_validation` disallowed slot names (supports `"any"`).
+    pub invalid_slots: Vec<str>
+    /// `accessories:attributes` modifier list.
+    pub attributes: Vec<CompAttributeEntry>
+    /// `accessories:attributes` tooltip visibility flag.
+    pub show_attributes_in_tooltip: bool
+    /// `accessories:stack_settings`.
+    pub stack_settings: StackSettings
+    /// `accessories:mob_effects`.
+    pub mob_effects: Vec<CompMobEffectEntry>
+    /// `accessories:nested_accessories` (inner stacks, bounded by `MAX_NESTED_ACCESSORIES`).
+    pub nested: Vec<AccessoryStack>
+    /// `accessories:custom_renderer` deferred renderer ID (empty when unset).
+    pub custom_renderer_id: str
+    /// `accessories:custom_renderer` disable-default-rendering flag.
+    pub disable_default_render: bool
+}
+
+/// Creates an empty `AccessoryComponents` record with identifier `id`.
+pub fn accessory_components_empty(id: u32) -> AccessoryComponents {
+    AccessoryComponents {
+        id: id
+        valid_slots: []
+        invalid_slots: []
+        attributes: []
+        show_attributes_in_tooltip: true
+        stack_settings: stack_settings_default()
+        mob_effects: []
+        nested: []
+        custom_renderer_id: ""
+        disable_default_render: false
+    }
+}
+
+/// Clones an `AccessoryComponents` record.
+pub fn accessory_components_clone(c: AccessoryComponents) -> AccessoryComponents {
+    let vs: Vec<str> = Vec.with_capacity<str>(c.valid_slots.len())
+    for i in 0u64..c.valid_slots.len() { vs.push(c.valid_slots[i].clone()) }
+    let ivs: Vec<str> = Vec.with_capacity<str>(c.invalid_slots.len())
+    for i in 0u64..c.invalid_slots.len() { ivs.push(c.invalid_slots[i].clone()) }
+    let attrs: Vec<CompAttributeEntry> = Vec.with_capacity<CompAttributeEntry>(c.attributes.len())
+    for i in 0u64..c.attributes.len() {
+        let a: CompAttributeEntry = CompAttributeEntry {
+            attribute_id: c.attributes[i].attribute_id.clone()
+            attribute_hash: c.attributes[i].attribute_hash
+            modifier_id: c.attributes[i].modifier_id.clone()
+            modifier_hash: c.attributes[i].modifier_hash
+            amount: c.attributes[i].amount
+            op: c.attributes[i].op
+            slot_name: c.attributes[i].slot_name.clone()
+            slot_hash: c.attributes[i].slot_hash
+            is_stackable: c.attributes[i].is_stackable
+            used_in_slot_validation: c.attributes[i].used_in_slot_validation
+        }
+        attrs.push(move a)
+    }
+    let effs: Vec<CompMobEffectEntry> = Vec.with_capacity<CompMobEffectEntry>(c.mob_effects.len())
+    for i in 0u64..c.mob_effects.len() { effs.push(c.mob_effects[i]) }
+    let nest: Vec<AccessoryStack> = Vec.with_capacity<AccessoryStack>(c.nested.len())
+    for i in 0u64..c.nested.len() { nest.push(c.nested[i]) }
+    AccessoryComponents {
+        id: c.id
+        valid_slots: move vs
+        invalid_slots: move ivs
+        attributes: move attrs
+        show_attributes_in_tooltip: c.show_attributes_in_tooltip
+        stack_settings: c.stack_settings
+        mob_effects: move effs
+        nested: move nest
+        custom_renderer_id: c.custom_renderer_id.clone()
+        disable_default_render: c.disable_default_render
+    }
+}
+
+/// Bounded store of `AccessoryComponents` records indexed by `comp_id` (plus saved `MCP1` blobs).
+pub struct ComponentStore {
+    /// Next non-zero `comp_id` to allocate.
+    pub next_id: u32
+    /// Stored component bundles.
+    pub entries: Vec<AccessoryComponents>
+}
+
+/// Creates an empty `ComponentStore`.
+pub fn component_store_new() -> ComponentStore {
+    ComponentStore { next_id: 1u32, entries: [] }
+}
+
+/// Finds the index of `comp_id` in `store`, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn component_store_find(store: ComponentStore, comp_id: u32) -> Option<u64> {
+    if comp_id == 0u32 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < store.entries.len() {
+        if store.entries[i].id == comp_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Inserts a new `AccessoryComponents` bundle and returns its assigned `comp_id` (`0` when full).
+pub fn component_store_insert(mut store: ComponentStore, move comp: AccessoryComponents) -> u32 {
+    if store.entries.len() >= 4096u64 || store.next_id == 0xFFFF_FFFFu32 {
+        return 0u32
+    }
+    let id: u32 = store.next_id
+    store.next_id += 1u32
+    let c: AccessoryComponents = move comp
+    c.id = id
+    store.entries.push(move c)
+    id
+}
+
+/// Inserts or replaces an `AccessoryComponents` bundle keeping its explicit `id`.
+pub fn component_store_put_with_id(mut store: ComponentStore, move comp: AccessoryComponents) -> bool {
+    if comp.id == 0u32 || comp.id == 0xFFFF_FFFFu32 {
+        return false
+    }
+    if comp.id >= store.next_id {
+        store.next_id = comp.id + 1u32
+    }
+    if component_store_find(store, comp.id) is .Some(idx) {
+        store.entries[idx] = move comp
+        return true
+    }
+    if store.entries.len() >= 4096u64 {
+        return false
+    }
+    store.entries.push(move comp)
+    true
+}
+
+/// Per-player synced screen and equip preferences (all 14 upstream `PlayerOptions`).
+pub struct PlayerOptions {
+    /// Right-click quick-equip crouch rule (`equip_control`).
+    pub equip_control: PlayerEquipControl
+    /// Show slots with no registered/equipped items (`unused_slots`).
+    pub show_unused_slots: bool
+    /// Show cosmetic override slots instead of normal slots in switch mode (`cosmetic`).
+    pub show_cosmetic_slots: bool
+    /// Render normal and cosmetic slots side by side (`side_by_side_slots`).
+    pub side_by_side_slots: bool
+    /// Number of columns in the accessory slot panel (`column_amount`, default `2`).
+    pub column_amount: u8
+    /// Slot widget variant: `WIDGET_PAGINATED` (`1`) or `WIDGET_SCROLLABLE` (`2`, default).
+    pub widget_type: u8
+    /// Show the slot-group filter sidebar (`group_filter`, default `true`).
+    pub show_group_filter: bool
+    /// Selected slot-group `xxh64(name, 0)` hashes (`filtered_groups`; empty = show all).
+    pub filtered_groups: Vec<u64>
+    /// Keep the entity preview panel centered (`entity_centered`, default `true`).
+    pub entity_centered: bool
+    /// Show double (front + back) entity preview (`side_by_side_entity`, default `false`).
+    pub side_by_side_entity: bool
+    /// Place the accessory slot panel on the left (`true`, default) or right (`false`).
+    pub main_widget_position: bool
+    /// Place the side widget together with the accessory panel (`true`) or opposite (`false`, default).
+    pub side_widget_position: bool
+    /// Show the 2x2 crafting grid panel (`show_crafting_grid`, default `false`).
+    pub show_crafting_grid: bool
+    /// Show the inline screen-options drawer (`advanced_settings`, default `false`).
+    pub advanced_settings: bool
+}
+
+/// Returns upstream-exact default `PlayerOptions`.
+pub fn player_options_default() -> PlayerOptions {
+    PlayerOptions {
+        equip_control: .MustNotCrouch
+        show_unused_slots: false
+        show_cosmetic_slots: false
+        side_by_side_slots: false
+        column_amount: 2u8
+        widget_type: WIDGET_SCROLLABLE
+        show_group_filter: true
+        filtered_groups: []
+        entity_centered: true
+        side_by_side_entity: false
+        main_widget_position: true
+        side_widget_position: false
+        show_crafting_grid: false
+        advanced_settings: false
+    }
+}
+
+/// Clones `PlayerOptions`.
+pub fn player_options_clone(o: PlayerOptions) -> PlayerOptions {
+    let fg: Vec<u64> = Vec.with_capacity<u64>(o.filtered_groups.len())
+    for i in 0u64..o.filtered_groups.len() { fg.push(o.filtered_groups[i]) }
+    PlayerOptions {
+        equip_control: o.equip_control
+        show_unused_slots: o.show_unused_slots
+        show_cosmetic_slots: o.show_cosmetic_slots
+        side_by_side_slots: o.side_by_side_slots
+        column_amount: o.column_amount
+        widget_type: o.widget_type
+        show_group_filter: o.show_group_filter
+        filtered_groups: move fg
+        entity_centered: o.entity_centered
+        side_by_side_entity: o.side_by_side_entity
+        main_widget_position: o.main_widget_position
+        side_widget_position: o.side_widget_position
+        show_crafting_grid: o.show_crafting_grid
+        advanced_settings: o.advanced_settings
+    }
+}
+
+/// Minimum allowed `column_amount` matching upstream `AccessoriesScreenSettingsLayout`.
+@budget(max_heap_allocs: 0)
+pub fn player_options_min_cols(o: PlayerOptions) -> u8 {
+    if o.widget_type == WIDGET_SCROLLABLE { 1u8 } else { 3u8 }
+}
+
+/// Maximum allowed `column_amount` matching upstream `AccessoriesScreenSettingsLayout`.
+@budget(max_heap_allocs: 0)
+pub fn player_options_max_cols(o: PlayerOptions) -> u8 {
+    if o.side_by_side_slots {
+        if o.side_by_side_entity { 4u8 } else { 6u8 }
+    } else {
+        9u8
+    }
+}
+
+/// Clamps `widget_type`, `column_amount`, and `filtered_groups` to valid upstream bounds.
+pub fn player_options_sanitize(mut o: PlayerOptions) {
+    if o.widget_type != WIDGET_PAGINATED && o.widget_type != WIDGET_SCROLLABLE {
+        o.widget_type = WIDGET_SCROLLABLE
+    }
+    let lo: u8 = player_options_min_cols(o)
+    let hi: u8 = player_options_max_cols(o)
+    if o.column_amount < lo { o.column_amount = lo }
+    if o.column_amount > hi { o.column_amount = hi }
+    while o.filtered_groups.len() > MAX_SLOT_GROUPS {
+        let _ = try o.filtered_groups.pop()
+    }
+}
+
+/// Returns `true` when `group_hash` is currently selected in `o.filtered_groups`.
+@budget(max_heap_allocs: 0)
+pub fn player_options_has_group(o: PlayerOptions, group_hash: u64) -> bool {
+    let i: u64 = 0u64
+    while i < o.filtered_groups.len() {
+        if o.filtered_groups[i] == group_hash {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Toggles `group_hash` in `o.filtered_groups`.
+pub fn player_options_toggle_group(mut o: PlayerOptions, group_hash: u64) {
+    if group_hash == 0u64 { return }
+    let i: u64 = 0u64
+    while i < o.filtered_groups.len() {
+        if o.filtered_groups[i] == group_hash {
+            let last: u64 = o.filtered_groups.len() - 1u64
+            if i != last {
+                o.filtered_groups[i] = o.filtered_groups[last]
+            }
+            let _ = try o.filtered_groups.pop()
+            return
+        }
+        i += 1u64
+    }
+    if o.filtered_groups.len() < MAX_SLOT_GROUPS {
+        o.filtered_groups.push(group_hash)
+    }
+}
+
+/// Humanoid bone anchor for 3D worn-accessory rendering (`HumanoidModel` parts).
+@derive(Copy, Eq)
+pub enum WornBone {
+    /// `HumanoidModel.head`.
+    Head
+    /// `HumanoidModel.body`.
+    Body
+    /// `HumanoidModel.rightArm`.
+    RightArm
+    /// `HumanoidModel.leftArm`.
+    LeftArm
+    /// `HumanoidModel.rightLeg`.
+    RightLeg
+    /// `HumanoidModel.leftLeg`.
+    LeftLeg
+}
+
+/// Bone-relative transform for a worn accessory (ready for `GAP-ACC-03` entity render layer).
+@derive(Copy)
+pub struct WornAttachment {
+    /// Target `HumanoidModel` bone.
+    pub bone: WornBone
+    /// Local translation in model blocks `(x, y, z)`.
+    pub tx: f32
+    /// Local translation Y.
+    pub ty: f32
+    /// Local translation Z.
+    pub tz: f32
+    /// Euler rotation X in degrees.
+    pub rx_deg: f32
+    /// Euler rotation Y in degrees.
+    pub ry_deg: f32
+    /// Euler rotation Z in degrees.
+    pub rz_deg: f32
+    /// Uniform scale factor.
+    pub scale: f32
+    /// Whether this attachment renders via vanilla `WingsLayer` (glider) or `CustomHeadLayer` (banner).
+    pub special_kind: u8
+}
+
+/// Returns the default `HumanoidModel` bone attachment for a built-in slot (`DefaultAccessoryRenderer`).
+@budget(max_heap_allocs: 0)
+pub fn default_worn_attachment(slot_hash: u64, index: u32, is_block: bool) -> WornAttachment {
+    let right: bool = (index % 2u32) == 0u32
+    let blk_scale: f32 = if is_block { 0.5f32 } else { 0.625f32 }
+    if slot_hash == prim.id_hash_full(SLOT_HAT) {
+        WornAttachment { bone: .Head, tx: 0.0f32, ty: -0.5f32, tz: 0.0f32, rx_deg: 0.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: if is_block { 1.0f32 } else { 0.75f32 }, special_kind: 0u8 }
+    } else if slot_hash == prim.id_hash_full(SLOT_FACE) {
+        WornAttachment { bone: .Head, tx: 0.0f32, ty: -0.25f32, tz: -0.26f32, rx_deg: 0.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.625f32, special_kind: 0u8 }
+    } else if slot_hash == prim.id_hash_full(SLOT_NECKLACE) {
+        WornAttachment { bone: .Body, tx: 0.0f32, ty: 0.15f32, tz: -0.14f32, rx_deg: 0.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.5f32, special_kind: 0u8 }
+    } else if slot_hash == prim.id_hash_full(SLOT_BACK) || slot_hash == prim.id_hash_full(SLOT_CAPE) {
+        WornAttachment { bone: .Body, tx: 0.0f32, ty: 0.35f32, tz: 0.16f32, rx_deg: 0.0f32, ry_deg: 180.0f32, rz_deg: 0.0f32, scale: if is_block { 0.75f32 } else { 0.85f32 }, special_kind: 0u8 }
+    } else if slot_hash == prim.id_hash_full(SLOT_BELT) {
+        WornAttachment { bone: .Body, tx: 0.0f32, ty: 0.65f32, tz: -0.14f32, rx_deg: 0.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: blk_scale, special_kind: 0u8 }
+    } else if slot_hash == prim.id_hash_full(SLOT_WRIST) {
+        WornAttachment { bone: if right { .RightArm } else { .LeftArm }, tx: 0.0f32, ty: 0.45f32, tz: 0.0f32, rx_deg: 0.0f32, ry_deg: 90.0f32, rz_deg: 0.0f32, scale: 0.4f32, special_kind: 0u8 }
+    } else if slot_hash == prim.id_hash_full(SLOT_HAND) {
+        WornAttachment { bone: if right { .RightArm } else { .LeftArm }, tx: 0.0f32, ty: 0.6f32, tz: 0.0f32, rx_deg: 0.0f32, ry_deg: 90.0f32, rz_deg: 0.0f32, scale: 0.45f32, special_kind: 0u8 }
+    } else if slot_hash == prim.id_hash_full(SLOT_RING) {
+        WornAttachment { bone: if right { .RightArm } else { .LeftArm }, tx: 0.0f32, ty: 0.62f32, tz: -0.06f32, rx_deg: 0.0f32, ry_deg: 90.0f32, rz_deg: 0.0f32, scale: 0.25f32, special_kind: 0u8 }
+    } else if slot_hash == prim.id_hash_full(SLOT_ANKLET) {
+        WornAttachment { bone: if right { .RightLeg } else { .LeftLeg }, tx: 0.0f32, ty: 0.55f32, tz: 0.0f32, rx_deg: 0.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.4f32, special_kind: 0u8 }
+    } else if slot_hash == prim.id_hash_full(SLOT_SHOES) {
+        WornAttachment { bone: if right { .RightLeg } else { .LeftLeg }, tx: 0.0f32, ty: 0.68f32, tz: 0.0f32, rx_deg: 0.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.5f32, special_kind: 0u8 }
+    } else {
+        // charm and any custom slot default to hip/body side
+        WornAttachment { bone: .Body, tx: if right { -0.2f32 } else { 0.2f32 }, ty: 0.62f32, tz: -0.14f32, rx_deg: 0.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.35f32, special_kind: 0u8 }
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive equality check.
+@budget(max_heap_allocs: 0)
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        let la: u8 = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `slot_name` is a unique (namespaced `ns:path`) slot.
+@budget(max_heap_allocs: 0)
+pub fn is_unique_slot_name(slot_name: str) -> bool {
+    let i: u64 = 0u64
+    while i < slot_name.len() {
+        if slot_name.byte(i) == ':' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `slot_name` is one of the 6 built-in `accessories_cosmetics:*` slots.
+@budget(max_heap_allocs: 0)
+pub fn is_cosmetic_armor_slot_hash(slot_hash: u64) -> bool {
+    slot_hash == prim.id_hash_full(SLOT_COSMETIC_HEAD)
+        || slot_hash == prim.id_hash_full(SLOT_COSMETIC_CHEST)
+        || slot_hash == prim.id_hash_full(SLOT_COSMETIC_LEGS)
+        || slot_hash == prim.id_hash_full(SLOT_COSMETIC_FEET)
+        || slot_hash == prim.id_hash_full(SLOT_COSMETIC_ANIMAL_BODY)
+        || slot_hash == prim.id_hash_full(SLOT_COSMETIC_SADDLE)
+}
+
+/// Returns `true` when `list` contains `needle` (or `"any"` when `allow_any` is true).
+@budget(max_heap_allocs: 0)
+pub fn str_list_contains_slot(list: [str], needle: str, allow_any: bool) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == needle || (allow_any && list[i] == SLOT_ANY) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `s` is a valid bounded namespaced or bare slot/resource identifier.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_id_str(s: str, max_len: u64) -> bool {
+    if s.is_empty() || s.len() > max_len {
+        return false
+    }
+    let colons: u32 = 0u32
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+            || c == '.'
+            || c == '/'
+            || c == ':'
+        if !ok {
+            return false
+        }
+        if c == ':' {
+            if i == 0u64 || i + 1u64 >= s.len() {
+                return false
+            }
+            colons += 1u32
+            if colons > 1u32 {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the `marrow.ITEM_EQUIP_*` code required by vanilla player armor slot `36..=39`.
+@budget(max_heap_allocs: 0)
+pub fn armor_inv_slot_equip_code(slot: u16) -> u8 {
+    if slot == INV_SLOT_HEAD { marrow.ITEM_EQUIP_HEAD }
+    else if slot == INV_SLOT_CHEST { marrow.ITEM_EQUIP_CHEST }
+    else if slot == INV_SLOT_LEGS { marrow.ITEM_EQUIP_LEGS }
+    else if slot == INV_SLOT_FEET { marrow.ITEM_EQUIP_FEET }
+    else { marrow.ITEM_EQUIP_NONE }
+}
+
+/// Clones a `Vec<str>`.
+pub fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+/// Joins `xs` with `","` without trailing separator.
+pub fn join_csv(xs: [str]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str(xs[i])
+    }
+    match (try b.to_str()) {
+        .Ok { value } => move value,
+        .Err { error: _ } => "",
+    }
+}
+
+/// Splits a comma-separated list, trimming ASCII whitespace and dropping empty items.
+pub fn split_csv(raw: str, max_items: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() { return out }
+    let parts: Vec<str> = raw.split(",")
+    for i in 0u64..parts.len() {
+        if out.len() >= max_items { break }
+        let t: str = parts[i].trim()
+        if !t.is_empty() && t.len() <= 128u64 {
+            out.push(move t)
+        }
+    }
+    out
+}

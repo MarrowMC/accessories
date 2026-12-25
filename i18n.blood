@@ -1,0 +1,376 @@
+namespace accessories
+
+// Localization helper (`marrow.Assets.localize` with `en_us` fallbacks) and
+// `ItemCatalog` hydrated from `marrow.Data.registry_ids("minecraft:item")`.
+
+/// Cached localized UI strings refreshed on `on_init` and `on_config_reload`.
+pub struct Labels {
+    /// `"Open Accessories Screen"`
+    pub open_screen: str
+    /// `"To Previous Screen"`
+    pub back_screen: str
+    /// `"Accessories"`
+    pub screen_title: str
+    /// `"Show Cosmetic Slots"`
+    pub show_cosmetics: str
+    /// `"Show Accessories Slots"`
+    pub show_accessories: str
+    /// `"Show Accessory"`
+    pub show_accessory: str
+    /// `"Hide Accessory"`
+    pub hide_accessory: str
+    /// `"Show Unused Slots"`
+    pub show_unused: str
+    /// `"Hide Unused Slots"`
+    pub hide_unused: str
+    /// `"Show crafting grid"`
+    pub show_crafting: str
+    /// `"Hide crafting grid"`
+    pub hide_crafting: str
+    /// `"Show Screen options"`
+    pub show_settings: str
+    /// `"Hide Screen options"`
+    pub hide_settings: str
+    /// `"Reset Group Filters"`
+    pub reset_groups: str
+    /// `"Equipped in: "`
+    pub equipped_in: str
+    /// `"Cosmetic "`
+    pub cosmetic_prefix: str
+    /// `"No active slots"`
+    pub no_slots: str
+    /// `"Config..."`
+    pub config_btn: str
+    /// `"Accessories Config"`
+    pub config_title: str
+    /// `"Save"`
+    pub save: str
+    /// `"Cancel"`
+    pub cancel: str
+    /// `"Reset Defaults"`
+    pub reset: str
+    /// `"Content"`
+    pub tab_content: str
+    /// `"Client"`
+    pub tab_client: str
+    /// `"Screen"`
+    pub tab_screen: str
+    /// `"Hover & Slots"`
+    pub tab_hover: str
+    /// `"Its bound to you till death!"`
+    pub cursed: str
+    /// Cached `slot_hash -> localized display name`.
+    pub slot_names: Vec<(u64, str)>
+    /// Cached `group_hash -> localized display name`.
+    pub group_names: Vec<(u64, str)>
+}
+
+/// Looks up `key` in `marrow.Assets.localize`, returning `fallback` when absent.
+pub fn loc_or(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let kh: u64 = prim.id_hash_full(key)
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u32 = marrow.Assets.localize(kh, mut buf)
+    if n == 0u32 || n.to_u64() > 256u64 {
+        return fallback.clone()
+    }
+    match (try std.text.from_utf8_slice(buf[0u64..n.to_u64()])) {
+        .Ok { value } => if value.is_empty() { fallback.clone() } else { move value },
+        .Err { error: _ } => fallback.clone(),
+    }
+}
+
+/// Returns default English `Labels` (no SDK service needed).
+pub fn labels_default() -> Labels {
+    Labels {
+        open_screen: "Open Accessories Screen"
+        back_screen: "To Previous Screen"
+        screen_title: "Accessories"
+        show_cosmetics: "Show Cosmetic Slots"
+        show_accessories: "Show Accessories Slots"
+        show_accessory: "Show Accessory"
+        hide_accessory: "Hide Accessory"
+        show_unused: "Show Unused Slots"
+        hide_unused: "Hide Unused Slots"
+        show_crafting: "Show crafting grid"
+        hide_crafting: "Hide crafting grid"
+        show_settings: "Show Screen options"
+        hide_settings: "Hide Screen options"
+        reset_groups: "Reset Group Filters"
+        equipped_in: "Equipped in: "
+        cosmetic_prefix: "Cosmetic "
+        no_slots: "No active slots"
+        config_btn: "Config..."
+        config_title: "Accessories Config"
+        save: "Save"
+        cancel: "Cancel"
+        reset: "Reset Defaults"
+        tab_content: "Content"
+        tab_client: "Client"
+        tab_screen: "Screen"
+        tab_hover: "Hover & Slots"
+        cursed: "Bound to you until death!"
+        slot_names: []
+        group_names: []
+    }
+}
+
+/// Formats `"foo_bar"` or `"ns:foo_bar"` into `"Foo Bar"` as a fallback when no lang entry exists.
+pub fn title_case_id(id: str) -> str {
+    let start: u64 = match find_byte(id, ':') {
+        .Some(ci) => ci + 1u64,
+        .None => 0u64,
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(id.len())
+    let cap_next: bool = true
+    let i: u64 = start
+    while i < id.len() {
+        let c: u8 = id.byte(i)
+        if c == '_' || c == '/' || c == '-' {
+            b.push_byte(' ')
+            cap_next = true
+        } else if cap_next && c >= 'a' && c <= 'z' {
+            b.push_byte(c - 32u8)
+            cap_next = false
+        } else {
+            b.push_byte(c)
+            cap_next = false
+        }
+        i += 1u64
+    }
+    match (try b.to_str()) {
+        .Ok { value } => move value,
+        .Err { error: _ } => id.clone(),
+    }
+}
+
+/// Loads `Labels` from `marrow.Assets.localize` and caches every slot and group label in `reg`.
+pub fn labels_load(reg: SlotRegistry) -> Labels needs { marrow.Assets } {
+    let l: Labels = Labels {
+        open_screen: loc_or("accessories.open.screen", "Open Accessories Screen")
+        back_screen: loc_or("accessories.back.screen", "To Previous Screen")
+        screen_title: loc_or("accessories.screen.title", "Accessories")
+        show_cosmetics: loc_or("accessories.slot_cosmetics.toggle.disabled", "Show Cosmetic Slots")
+        show_accessories: loc_or("accessories.slot_cosmetics.toggle.enabled", "Show Accessories Slots")
+        show_accessory: loc_or("accessories.display.toggle.show", "Show Accessory")
+        hide_accessory: loc_or("accessories.display.toggle.hide", "Hide Accessory")
+        show_unused: loc_or("accessories.unused_slots.toggle.show", "Show Unused Slots")
+        hide_unused: loc_or("accessories.unused_slots.toggle.hide", "Hide Unused Slots")
+        show_crafting: loc_or("accessories.crafting_grid.toggle.disabled.tooltip", "Show crafting grid")
+        hide_crafting: loc_or("accessories.crafting_grid.toggle.enabled.tooltip", "Hide crafting grid")
+        show_settings: loc_or("accessories.advanced_options.toggle.disabled.tooltip", "Show Screen options")
+        hide_settings: loc_or("accessories.advanced_options.toggle.enabled.tooltip", "Hide Screen options")
+        reset_groups: loc_or("accessories.reset.group_filter", "Reset Group Filters")
+        equipped_in: loc_or("accessories.tooltip.currently_equipped_in", "Equipped in: ")
+        cosmetic_prefix: loc_or("accessories.screen.cosmetic_prefix", "Cosmetic ")
+        no_slots: loc_or("accessories.screen.no_slots", "No active slots")
+        config_btn: loc_or("accessories.screen.config_button", "Config...")
+        config_title: loc_or("text.config.accessories.title", "Accessories Config")
+        save: loc_or("accessories.config.save", "Save")
+        cancel: loc_or("accessories.config.cancel", "Cancel")
+        reset: loc_or("accessories.config.reset", "Reset Defaults")
+        tab_content: loc_or("accessories.config.tab.content", "Content")
+        tab_client: loc_or("accessories.config.tab.client", "Client")
+        tab_screen: loc_or("accessories.config.tab.screen", "Screen")
+        tab_hover: loc_or("accessories.config.tab.hover", "Hover & Slots")
+        cursed: loc_or("accessories.tooltip.validator.cursed", "Bound to you until death!")
+        slot_names: []
+        group_names: []
+    }
+    for i in 0u64..reg.slots.len() {
+        let dotted: str = reg.slots[i].name.replace(":", ".")
+        let key: str = if reg.slots[i].alt_translation.is_empty() {
+            "accessories.slot.$dotted"
+        } else {
+            reg.slots[i].alt_translation.clone()
+        }
+        let fb: str = title_case_id(reg.slots[i].name)
+        let val: str = loc_or(key, fb)
+        l.slot_names.push((reg.slots[i].name_hash, move val))
+    }
+    for i in 0u64..reg.groups.len() {
+        let dotted: str = reg.groups[i].name.replace(":", ".")
+        let key: str = "accessories.slot.group.$dotted"
+        let fb: str = title_case_id(reg.groups[i].name)
+        let val: str = loc_or(key, fb)
+        l.group_names.push((reg.groups[i].name_hash, move val))
+    }
+    l
+}
+
+/// Returns the cached localized display name for `slot_hash`, or `fallback`.
+pub fn labels_slot_name(l: Labels, slot_hash: u64, fallback: str) -> str {
+    for i in 0u64..l.slot_names.len() {
+        if l.slot_names[i].0 == slot_hash { return l.slot_names[i].1.clone() }
+    }
+    title_case_id(fallback)
+}
+
+/// Returns the cached localized display name for `group_hash`, or `fallback`.
+pub fn labels_group_name(l: Labels, group_hash: u64, fallback: str) -> str {
+    for i in 0u64..l.group_names.len() {
+        if l.group_names[i].0 == group_hash { return l.group_names[i].1.clone() }
+    }
+    title_case_id(fallback)
+}
+
+/// One entry in `ItemCatalog` sorted by `hash` for `O(log N)` lookup.
+pub struct ItemIdEntry {
+    /// `xxh64(id, 0)`.
+    pub hash: u64
+    /// Full registry identifier (`"ns:path"`).
+    pub id: str
+}
+
+/// Cached `minecraft:item` registry table and per-slot "used by at least one tagged item" set.
+pub struct ItemCatalog {
+    /// Sorted by `hash` ascending.
+    pub entries: Vec<ItemIdEntry>
+    /// `true` once hydrated from `Data.registry_ids("minecraft:item")`.
+    pub loaded: bool
+    /// Slot `name_hash`es that have at least one registered item matching their tag.
+    pub tagged_used_slots: Vec<u64>
+    /// Cached `(item_hash ^ meta_id) -> custom/display name` for equipped/hovered items.
+    pub display_names: Vec<(u64, u32, str)>
+}
+
+/// Creates an empty `ItemCatalog`.
+pub fn item_catalog_new() -> ItemCatalog {
+    ItemCatalog {
+        entries: []
+        loaded: false
+        tagged_used_slots: []
+        display_names: []
+    }
+}
+
+/// Hydrates `cat` from `marrow.Data.registry_ids("minecraft:item")`.
+pub fn item_catalog_refresh(mut cat: ItemCatalog, reg: SlotRegistry) -> bool needs { marrow.Data } {
+    let rh: u64 = prim.id_hash_full("minecraft:item")
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Data.registry_ids(rh, mut empty)
+    if total <= 0i64 || total > 4_194_304i64 {
+        return false
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Data.registry_ids(rh, mut buf.view_of_mut())
+    if got != total {
+        return false
+    }
+    let raw: [u8] = buf.view_of()
+    cat.entries.clear()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == '\n' {
+            if i > start {
+                let end: u64 = if raw[i - 1u64] == '\r' { i - 1u64 } else { i }
+                if end > start {
+                    if (try std.text.from_utf8_slice(raw[start..end])) is .Ok { value } {
+                        let h: u64 = prim.id_hash_full(value)
+                        cat.entries.push(ItemIdEntry { hash: h, id: move value })
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    cat.entries.sort_by { a, b =>
+        if a.hash < b.hash { .Less }
+        else if a.hash > b.hash { .Greater }
+        else { .Equal }
+    }
+    cat.loaded = cat.entries.len() > 0u64
+    item_catalog_refresh_used_slots(mut cat, reg)
+    cat.loaded
+}
+
+/// Recomputes `cat.tagged_used_slots` by checking which `SlotType` item tags have at least one member.
+pub fn item_catalog_refresh_used_slots(mut cat: ItemCatalog, reg: SlotRegistry) needs { marrow.Data } {
+    cat.tagged_used_slots.clear()
+    if cat.entries.is_empty() { return }
+    let h_any: u64 = prim.id_hash_full("accessories:any")
+    let h_all: u64 = prim.id_hash_full("accessories:all")
+    let any_hit: bool = false
+    for ei in 0u64..cat.entries.len() {
+        let rk: resource.ResourceKey = resource.key_from_bits(cat.entries[ei].hash)
+        if marrow.Data.tag_has(h_any, rk) || marrow.Data.tag_has(h_all, rk) {
+            any_hit = true
+            break
+        }
+    }
+    let h_tag_pred: u64 = prim.id_hash_full(PRED_TAG)
+    for ri in 0u64..reg.slots.len() {
+        if !u64_slice_contains(reg.slots[ri].validator_hashes.view_of(), h_tag_pred) {
+            continue
+        }
+        if any_hit {
+            cat.tagged_used_slots.push(reg.slots[ri].name_hash)
+            continue
+        }
+        let th: u64 = reg.slots[ri].tag_hash
+        for ei in 0u64..cat.entries.len() {
+            let rk: resource.ResourceKey = resource.key_from_bits(cat.entries[ei].hash)
+            if marrow.Data.tag_has(th, rk) {
+                cat.tagged_used_slots.push(reg.slots[ri].name_hash)
+                break
+            }
+        }
+    }
+}
+
+/// Returns the registry ID string for `item_hash`, or `""` if unknown.
+pub fn item_catalog_id(cat: ItemCatalog, item_hash: u64) -> str {
+    if item_hash == 0u64 { return "" }
+    let lo: u64 = 0u64
+    let hi: u64 = cat.entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let h: u64 = cat.entries[mid].hash
+        if h == item_hash {
+            return cat.entries[mid].id.clone()
+        } else if h < item_hash {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    ""
+}
+
+/// Records a display name observed from `WorldRead.player_item_text` (bounded LRU-like cap 512).
+pub fn item_catalog_remember_name(mut cat: ItemCatalog, item_hash: u64, meta_id: u32, name: str) {
+    if item_hash == 0u64 || name.is_empty() { return }
+    for i in 0u64..cat.display_names.len() {
+        if cat.display_names[i].0 == item_hash && cat.display_names[i].1 == meta_id {
+            if cat.display_names[i].2 != name {
+                cat.display_names[i] = (item_hash, meta_id, name.clone())
+            }
+            return
+        }
+    }
+    if cat.display_names.len() >= 512u64 {
+        cat.display_names[0u64] = (item_hash, meta_id, name.clone())
+    } else {
+        cat.display_names.push((item_hash, meta_id, name.clone()))
+    }
+}
+
+/// Resolves a human-readable display name for `st` (cached name -> `Assets.localize` -> title-cased ID).
+pub fn item_catalog_display_name(cat: ItemCatalog, st: AccessoryStack) -> str needs { marrow.Assets } {
+    for i in 0u64..cat.display_names.len() {
+        if cat.display_names[i].0 == st.item_hash && cat.display_names[i].1 == st.meta_id {
+            return cat.display_names[i].2.clone()
+        }
+    }
+    let id: str = item_catalog_id(cat, st.item_hash)
+    if id.is_empty() { return "Item" }
+    let dotted: str = id.replace(":", ".")
+    let ikey: str = "item.$dotted"
+    let bkey: str = "block.$dotted"
+    let from_item: str = loc_or(ikey, "")
+    if !from_item.is_empty() { return from_item }
+    let from_block: str = loc_or(bkey, "")
+    if !from_block.is_empty() { return from_block }
+    title_case_id(id)
+}
