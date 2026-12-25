@@ -52,6 +52,31 @@ pub struct PendingPlayerDeath {
     pub keep_acc: bool
 }
 
+/// An armor stand with a holder that a player stopped tracking. It broke, or it only went out of range.
+@derive(Copy)
+pub struct UntrackedStand {
+    /// Persistent UUID of the armor stand.
+    pub uuid: Uuid128
+    /// Entity handle at the moment tracking stopped.
+    pub entity: ai.EntityId
+    /// Dimension of the armor stand.
+    pub dim: i32
+    /// Last position of the armor stand.
+    pub pos: marrow.Vec3d
+    /// Server tick when tracking stopped.
+    pub since: u64
+}
+
+/// Ticks to keep watching an `UntrackedStand` that still exists. The entity mirror may lag a tick behind the event.
+priv const UNTRACKED_ALIVE_TICKS: u64 = 20u64
+
+/// Ticks a stand must be gone from a loaded chunk before it counts as broken when no player is near.
+/// An unloading chunk loses its entities before `WorldRead.is_loaded` turns false.
+priv const UNTRACKED_GONE_TICKS: u64 = 100u64
+
+/// Distance in blocks at which a player always keeps the chunk of a stand loaded (2 chunks, the lowest view distance).
+priv const UNTRACKED_NEAR_BLOCKS: f64 = 32.0f64
+
 /// Per-player fall-flying tick accumulator for 1-durability-per-20-ticks glider wear.
 @derive(Copy, Eq)
 pub struct FallFlyCounter {
@@ -1636,6 +1661,84 @@ priv fn entity_holds_totem(
     stack_is_totem(o)
 }
 
+/// Marks a non-player holder as dead and drops what it wore, unless a mod claims the drops.
+priv fn drop_dead_entity_accessories(
+    mut st: LiveState,
+    hi: u64,
+    entity_id: u32,
+    dim: i32,
+    pos: marrow.Vec3d,
+) needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    st.server_holders.holders[hi].was_dead = true
+    let u: Uuid128 = st.server_holders.holders[hi].uuid
+    let replies: Vec<u8> = emit_acc_event(API_EV_BEFORE_DEATH, encode_ev_before_death(u, false, false, false).view_of())
+    if any_reply_byte(replies.view_of(), 1u8) { return }
+    let dr: DeathDropResult = resolve_death_drops(
+        mut st.server_holders.holders[hi], st.registry, st.validators, mut st.comps, false, false,
+    )
+    spawn_drops(mut st.mcp1, dim, pos, dr.dropped.view_of())
+    clear_entity_applied_attrs(mut st, entity_id, true)
+    send_holder_to_tracking_and_self(0u32, entity_id, dim, pos, st.server_holders.holders[hi], false)
+    marrow.Save.mark_dirty()
+}
+
+priv fn player_near(dim: i32, pos: marrow.Vec3d, dist: f64) -> bool needs { marrow.WorldRead } {
+    let pids: [u32; 128] = [0u32; 128]
+    let pn: u32 = marrow.WorldRead.player_list(mut pids)
+    let lim: u64 = if pn.to_u64() < 128u64 { pn.to_u64() } else { 128u64 }
+    for i in 0u64..lim {
+        if marrow.WorldRead.player_dim(pids[i]) != dim { continue }
+        let p: marrow.Vec3d = marrow.WorldRead.player_pos(pids[i])
+        let dx: f64 = p.x - pos.x
+        let dz: f64 = p.z - pos.z
+        if dx * dx + dz * dz <= dist * dist { return true }
+    }
+    false
+}
+
+/// Drops the accessories of armor stands that broke. A stand is removed without dying, so `on_living_death`
+/// never runs for it. A stand whose chunk unloaded, or that is only out of range, keeps them.
+pub fn drop_broken_stands(
+    mut st: LiveState,
+    tick: u64,
+) needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    if st.untracked_stands.is_empty() { return }
+    let list: Vec<UntrackedStand> = Vec.with_capacity<UntrackedStand>(st.untracked_stands.len())
+    for i in 0u64..st.untracked_stands.len() { list.push(st.untracked_stands[i]) }
+    st.untracked_stands.clear()
+    for i in 0u64..list.len() {
+        let us: UntrackedStand = list[i]
+        let age: u64 = if tick > us.since { tick - us.since } else { 0u64 }
+        if marrow.WorldRead.entity_get(us.entity).is_some() {
+            if age < UNTRACKED_ALIVE_TICKS { st.untracked_stands.push(us) }
+            continue
+        }
+        let cx: i32 = std.f64.floor(us.pos.x / 16.0f64).to_i32()
+        let cz: i32 = std.f64.floor(us.pos.z / 16.0f64).to_i32()
+        if !marrow.WorldRead.is_loaded(us.dim, cx, cz) { continue }
+        if age < UNTRACKED_GONE_TICKS && !player_near(us.dim, us.pos, UNTRACKED_NEAR_BLOCKS) {
+            st.untracked_stands.push(us)
+            continue
+        }
+        let .Some(hi) = holder_store_find(st.server_holders, us.uuid) else { continue }
+        if st.server_holders.holders[hi].load_failed || st.server_holders.holders[hi].was_dead { continue }
+        drop_dead_entity_accessories(mut st, hi, (us.entity.bits & 0xFFFF_FFFFu64).to_u32(), us.dim, us.pos)
+    }
+}
+
+priv fn forget_untracked_stand(mut st: LiveState, u: Uuid128) {
+    let i: u64 = 0u64
+    while i < st.untracked_stands.len() {
+        if st.untracked_stands[i].uuid == u {
+            let last: u64 = st.untracked_stands.len() - 1u64
+            if i != last { st.untracked_stands[i] = st.untracked_stands[last] }
+            let _ = try st.untracked_stands.pop()
+            return
+        }
+        i += 1u64
+    }
+}
+
 priv fn st_on_living_death(
     mut st: LiveState,
     ev: marrow.LivingDeathEvent,
@@ -1706,17 +1809,7 @@ priv fn st_on_living_death(
         let u: Uuid128 = Uuid128 { hi: ehi, lo: elo }
         let .Some(hi) = holder_store_find(st.server_holders, u) else { return }
         if st.server_holders.holders[hi].load_failed || st.server_holders.holders[hi].was_dead { return }
-        st.server_holders.holders[hi].was_dead = true
-        let replies: Vec<u8> = emit_acc_event(API_EV_BEFORE_DEATH, encode_ev_before_death(u, false, false, false).view_of())
-        if !any_reply_byte(replies.view_of(), 1u8) {
-            let dr: DeathDropResult = resolve_death_drops(
-                mut st.server_holders.holders[hi], st.registry, st.validators, mut st.comps, false, false,
-            )
-            spawn_drops(mut st.mcp1, ev.dim, ev.pos, dr.dropped.view_of())
-            clear_entity_applied_attrs(mut st, eid_u32, true)
-            send_holder_to_tracking_and_self(0u32, eid_u32, ev.dim, ev.pos, st.server_holders.holders[hi], false)
-            marrow.Save.mark_dirty()
-        }
+        drop_dead_entity_accessories(mut st, hi, eid_u32, ev.dim, ev.pos)
         return
     }
 
@@ -1766,10 +1859,17 @@ pub fn on_entity_track(ev: marrow.EntityTrackEvent) needs { marrow.Core, marrow.
     if !ev.started {
         if eid_u32 != ev.watcher_player_id && holder_store_find(sl[0u64].server_holders, u).is_some() {
             send_s2c(ev.watcher_player_id, .InvalidateCache { entity_id: eid_u32 })
+            if ev.entity_type_hash == prim.id_hash_full("minecraft:armor_stand") {
+                forget_untracked_stand(mut sl[0u64], u)
+                sl[0u64].untracked_stands.push(UntrackedStand {
+                    uuid: u, entity: ev.entity, dim: ev.dim, pos: ev.pos, since: marrow.Core.tick(),
+                })
+            }
         }
         return
     }
     if !ev.is_player {
+        forget_untracked_stand(mut sl[0u64], u)
         remember_live_entity(mut sl[0u64], u, ev.entity.bits)
     }
     let .Some(hi) = holder_store_find(sl[0u64].server_holders, u) else { return }

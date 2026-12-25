@@ -477,6 +477,77 @@ test "simhost_service_ipc_stacked_reload_and_wearables" {
     marrow.sim_close(move sim)
 }
 
+/// Puts a banner on armor stand `u` and says whether it still wears it.
+priv fn stand_wears(u: Uuid128, put_on: bool) -> bool needs { marrow.Core } {
+    let h_banner: u64 = prim.id_hash_full("minecraft:red_banner")
+    let worn: bool = false
+    if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        if holder_store_find(sl[0u64].server_holders, u) is .Some(hi) {
+            if put_on {
+                let ci: u64 = holder_find_container(sl[0u64].server_holders.holders[hi], prim.id_hash_full("hat")) ?? 0u64
+                sl[0u64].server_holders.holders[hi].containers[ci].items[0u64] = stack_of(h_banner, 1u32, 16u16)
+            }
+            worn = holder_is_equipped(sl[0u64].server_holders.holders[hi], h_banner)
+        }
+        marrow.state_release<std.Box<LiveState>>(move lease)
+    }
+    worn
+}
+
+test "simhost_broken_armor_stand_drops_accessories" {
+    let sim = marrow.sim_new()
+    let near: marrow.Vec3d = marrow.Vec3d { x: 8.0f64, y: 64.0f64, z: 8.0f64 }
+    let far: marrow.Vec3d = marrow.Vec3d { x: 200.0f64, y: 64.0f64, z: 8.0f64 }
+    let _eid = marrow.sim_add_player(sim, 900u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full("minecraft:item"), ["minecraft:air", "minecraft:red_banner"])
+    let h_stand: u64 = prim.id_hash_full("minecraft:armor_stand")
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 12i32, 0i32, true)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        for n in 1u64..=4u64 {
+            // 1: broken nearby, 2: alive but out of range, 3: gone with its chunk, 4: broken far away.
+            let u: Uuid128 = Uuid128 { hi: 7u64, lo: n }
+            let pos: marrow.Vec3d = if n >= 3u64 { far } else { near }
+            let eid: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:armor_stand", 0i32, pos, 0.25f32, 1.975f32, 20.0f32)
+            if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+                let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+                let evicted: Vec<AccessoryStack> = []
+                assert ensure_holder_synced(mut sl[0u64], u, h_stand, mut evicted).is_some()
+                marrow.state_release<std.Box<LiveState>>(move lease)
+            }
+            assert stand_wears(u, true)
+            let dropped: u64 = marrow.sim_dropped_items_ex(sim).len()
+            marrow.sim_set_chunk_loaded(sim, 0i32, 12i32, 0i32, n != 3u64)
+            if n != 2u64 { assert marrow.WorldWrite.entity_despawn(eid) }
+            on_entity_track(marrow.EntityTrackEvent {
+                started: false, watcher_player_id: 900u32, entity: eid, dim: 0i32,
+                entity_type_hash: h_stand, uuid_hi: u.hi, uuid_lo: u.lo,
+                pos: pos, is_living: true, is_player: false,
+            })
+            on_server_tick()
+            if n == 1u64 {
+                assert !stand_wears(u, false)
+                assert marrow.sim_dropped_items_ex(sim).len() == dropped + 1u64
+                // Only once.
+                on_server_tick()
+                assert marrow.sim_dropped_items_ex(sim).len() == dropped + 1u64
+            } else {
+                // Far away it takes some time to be sure that the chunk stays loaded.
+                assert stand_wears(u, false)
+                for _t in 0u32..120u32 { marrow.sim_advance_frame(sim) }
+                on_server_tick()
+                assert stand_wears(u, false) == (n != 4u64)
+                assert marrow.sim_dropped_items_ex(sim).len() == dropped + (if n == 4u64 { 1u64 } else { 0u64 })
+            }
+        }
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
 test "simhost_s2c_drain_missing_state_burst_and_tick_sweep" {
     let sim = marrow.sim_new()
     let _eid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })

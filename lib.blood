@@ -33,6 +33,8 @@ pub struct LiveState {
     pub fall_fly: Vec<FallFlyCounter>
     /// Tracked live non-player `(uuid, entity_bits)` pairs on the server.
     pub server_live_entities: Vec<(Uuid128, u64)>
+    /// Armor stands with a holder that a player just stopped tracking (see `drop_broken_stands`).
+    pub untracked_stands: Vec<UntrackedStand>
     /// Client-side `(uuid, mc_entity_id)` pairs for retained 3D wearable rendering.
     pub client_entity_ids: Vec<(Uuid128, u32)>
     /// Client-side entity IDs queued for `Gpu.entity_attachments_clear`.
@@ -119,6 +121,7 @@ pub fn live_state_new() -> LiveState {
         pending_deaths: []
         fall_fly: []
         server_live_entities: []
+        untracked_stands: []
         client_entity_ids: []
         client_clear_eids: []
         client_render_dirty: false
@@ -320,6 +323,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.Assets, marrow.D
     sl[0u64].pending_deaths.clear()
     sl[0u64].fall_fly.clear()
     sl[0u64].server_live_entities.clear()
+    sl[0u64].untracked_stands.clear()
     sl[0u64].client_entity_ids.clear()
     sl[0u64].client_clear_eids.clear()
     sl[0u64].client_render_dirty = true
@@ -1139,6 +1143,7 @@ pub fn on_server_tick() needs { marrow.Core, marrow.Save, marrow.Assets, marrow.
     drain_c2s_packets(mut sl[0u64], false)
     reload_datapacks_if_changed(mut sl[0u64], false)
     flush_all_pending_deaths(mut sl[0u64])
+    drop_broken_stands(mut sl[0u64], tick)
     if !sl[0u64].catalog.loaded {
         st_refresh_catalog(mut sl[0u64])
     } else if tick >= sl[0u64].last_tag_refresh_tick + 200u64 {
