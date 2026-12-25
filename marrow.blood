@@ -4,26 +4,45 @@ Mod {
     id: "accessories"
     name: "Accessories (Unofficial Marrow Port)"
     version: "0.0.1"
+    description: "Data-driven accessory slots, cosmetic armor and mount overrides, 3D worn rendering, and the accessories.api.v1 cross-mod service. Unofficial Marrow port of wisp-forest/accessories (1.4.3-beta)."
     side: .Both
-    sdk: "^0.3.6"
+    sdk: "^0.3.7"
     mc: ["26.4.1"]
     license: "MIT"
-    authors: ["MarrowMC (unofficial port; original by Wisp Forest: blodhgarm, chyzman, Dr.Zeal)"]
+    icon: "assets/accessories/icon.png"
+    homepage: "https://github.com/MarrowMC/accessories"
+    issues: "https://github.com/MarrowMC/accessories/issues"
     repo: "https://github.com/MarrowMC/accessories"
+    authors: ["MarrowMC", "blodhgarm (upstream)", "chyzman (upstream)", "Dr.Zeal (upstream)"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/accessories" },
+        Credit { name: "Wisp Forest (upstream)", role: "Author", homepage: "https://github.com/wisp-forest/accessories" },
+        Credit { name: "blodhgarm (upstream)", role: "Author" },
+        Credit { name: "chyzman (upstream)", role: "Author" },
+        Credit { name: "Dr.Zeal (upstream)", role: "Author" }
+    ]
+    links: [
+        Link { key: "accessories.upstream", url: "https://github.com/wisp-forest/accessories" }
+    ]
+    namespaces: ["accessories", "accessories_cosmetics"]
+    has_config_screen: true
+    has_services: true
     provides: ["accessories.api.v1"]
     exports: [
         "accessories.API_SERVICE_ID",
+        "accessories.API_EVENTS_TOPIC_ID",
         "accessories.handle_api_call",
         "accessories.encode_api_request",
         "accessories.decode_api_response"
     ]
-    caps: [.WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
+    caps: [.Render, .WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
     hooks: [
         .Init,
         .Shutdown,
         .ClientTick,
         .ServerTick,
         .Hud2d,
+        .HudPhase,
         .Input,
         .PlayerJoin,
         .PlayerLeave,
@@ -32,10 +51,297 @@ Mod {
         .WorldLoad,
         .WorldSave,
         .ItemAction,
+        .ItemTooltip,
+        .XpOrb,
+        .LivingDeath,
+        .EntityInteract,
         .ConfigReload,
         .CommandExec,
         .ClientCommand,
-        .ScreenMouse
+        .ScreenMouse,
+        .ScreenLifecycle,
+        .EntityTrack,
+        .Dispense
+    ]
+    commands: [
+        Command {
+            name: "accessories"
+            side: .Server
+            perm_level: 0
+            executable: true
+            children: [
+                Literal { name: "config", perm_level: 0, executable: true },
+                Literal {
+                    name: "edit"
+                    perm_level: 2
+                    executable: true
+                    children: [
+                        Arg { name: "entity", kind: .Entity, executable: true }
+                    ]
+                },
+                Literal {
+                    name: "feature"
+                    perm_level: 2
+                    children: [
+                        Literal {
+                            name: "enable"
+                            children: [
+                                Arg { name: "feature", kind: .Word, executable: true, suggestions: ["banner", "glider", "totem"] }
+                            ]
+                        },
+                        Literal {
+                            name: "disable"
+                            children: [
+                                Arg { name: "feature", kind: .Word, executable: true, suggestions: ["banner", "glider", "totem"] }
+                            ]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "dump"
+                    perm_level: 2
+                    children: [
+                        Literal { name: "slots", executable: true },
+                        Literal { name: "groups", executable: true },
+                        Literal { name: "entity_bindings", executable: true }
+                    ]
+                },
+                Literal {
+                    name: "slot"
+                    perm_level: 2
+                    children: [
+                        Literal {
+                            name: "get"
+                            children: [
+                                Arg {
+                                    name: "entity"
+                                    kind: .Entity
+                                    children: [
+                                        Arg {
+                                            name: "slot"
+                                            kind: .String
+                                            executable: true
+                                            suggestions: ["anklet", "back", "belt", "cape", "charm", "face", "hand", "hat", "necklace", "ring", "shoes", "wrist"]
+                                            children: [
+                                                Arg { name: "scale", kind: .Double, executable: true }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ]
+                        },
+                        Literal {
+                            name: "modifier"
+                            children: [
+                                Literal {
+                                    name: "clear"
+                                    children: [
+                                        Arg {
+                                            name: "entity"
+                                            kind: .Entity
+                                            executable: true
+                                            children: [
+                                                Arg {
+                                                    name: "slot"
+                                                    kind: .String
+                                                    executable: true
+                                                    suggestions: ["anklet", "back", "belt", "cape", "charm", "face", "hand", "hat", "necklace", "ring", "shoes", "wrist"]
+                                                }
+                                            ]
+                                        }
+                                    ]
+                                },
+                                Arg {
+                                    name: "entity"
+                                    kind: .Entity
+                                    children: [
+                                        Arg {
+                                            name: "slot"
+                                            kind: .String
+                                            suggestions: ["anklet", "back", "belt", "cape", "charm", "face", "hand", "hat", "necklace", "ring", "shoes", "wrist"]
+                                            children: [
+                                                Arg {
+                                                    name: "id"
+                                                    kind: .Ident
+                                                    children: [
+                                                        Literal {
+                                                            name: "add"
+                                                            children: [
+                                                                Arg {
+                                                                    name: "amount"
+                                                                    kind: .Double
+                                                                    children: [
+                                                                        Arg {
+                                                                            name: "operation"
+                                                                            kind: .Word
+                                                                            executable: true
+                                                                            suggestions: ["add_value", "add_multiplied_base", "add_multiplied_total"]
+                                                                            children: [
+                                                                                Arg { name: "is_persistent", kind: .Bool, executable: true }
+                                                                            ]
+                                                                        }
+                                                                    ]
+                                                                }
+                                                            ]
+                                                        },
+                                                        Literal { name: "remove", executable: true },
+                                                        Literal {
+                                                            name: "get"
+                                                            executable: true
+                                                            children: [
+                                                                Arg { name: "scale", kind: .Double, executable: true }
+                                                            ]
+                                                        }
+                                                    ]
+                                                }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "item"
+                    perm_level: 2
+                    children: [
+                        Literal {
+                            name: "replace"
+                            children: [
+                                Literal {
+                                    name: "entity"
+                                    children: [
+                                        Arg { name: "args", kind: .Greedy, executable: true }
+                                    ]
+                                },
+                                Literal {
+                                    name: "block"
+                                    children: [
+                                        Arg { name: "args", kind: .Greedy, executable: true }
+                                    ]
+                                }
+                            ]
+                        },
+                        Literal {
+                            name: "modify"
+                            children: [
+                                Literal {
+                                    name: "entity"
+                                    children: [
+                                        Arg { name: "args", kind: .Greedy, executable: true }
+                                    ]
+                                },
+                                Literal {
+                                    name: "block"
+                                    children: [
+                                        Arg { name: "args", kind: .Greedy, executable: true }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "enchant"
+                    perm_level: 2
+                    children: [
+                        Arg {
+                            name: "targets"
+                            kind: .Entities
+                            children: [
+                                Arg {
+                                    name: "enchantment"
+                                    kind: .Ident
+                                    executable: true
+                                    suggestions: ["minecraft:mending", "minecraft:unbreaking", "minecraft:binding_curse", "minecraft:vanishing_curse", "minecraft:fortune", "minecraft:looting", "minecraft:respiration", "minecraft:depth_strider", "minecraft:swift_sneak"]
+                                    children: [
+                                        Arg { name: "level", kind: .Int, min: 0, max: 255, executable: true }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "components"
+                    perm_level: 2
+                    children: [
+                        Literal {
+                            name: "effect"
+                            children: [
+                                Literal {
+                                    name: "add"
+                                    children: [
+                                        Arg { name: "args", kind: .Greedy, executable: true }
+                                    ]
+                                }
+                            ]
+                        },
+                        Literal {
+                            name: "nest"
+                            children: [
+                                Arg { name: "item", kind: .Greedy, executable: true }
+                            ]
+                        },
+                        Literal {
+                            name: "slot"
+                            children: [
+                                Literal {
+                                    name: "add"
+                                    children: [
+                                        Arg { name: "args", kind: .Greedy, executable: true }
+                                    ]
+                                },
+                                Literal {
+                                    name: "remove"
+                                    children: [
+                                        Arg { name: "args", kind: .Greedy, executable: true }
+                                    ]
+                                }
+                            ]
+                        },
+                        Literal {
+                            name: "stack-sizing"
+                            children: [
+                                Literal {
+                                    name: "useStackSize"
+                                    children: [
+                                        Arg { name: "value", kind: .Bool, executable: true }
+                                    ]
+                                },
+                                Arg { name: "size", kind: .Int, min: 0, max: 99, executable: true }
+                            ]
+                        },
+                        Literal {
+                            name: "attribute"
+                            children: [
+                                Arg { name: "args", kind: .Greedy, executable: true }
+                            ]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "rendering"
+                    perm_level: 2
+                    children: [
+                        Literal {
+                            name: "create-renderer-stack"
+                            children: [
+                                Arg { name: "args", kind: .Greedy, executable: true }
+                            ]
+                        },
+                        Literal {
+                            name: "listen-to-renderer"
+                            executable: true
+                            children: [
+                                Arg { name: "renderer_id", kind: .Ident, executable: true }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
     ]
     deps: []
 }

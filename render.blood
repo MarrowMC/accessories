@@ -1,0 +1,688 @@
+namespace accessories
+
+// Client-side 3D worn-accessory attachment builder, cosmetic armor/body/saddle
+// override sync, hover preview tinting (`AccessoriesFunkyRenderingState`), and
+// data-driven `CustomRendererLoader` (`accessories/render/renderer`) +
+// `RendererBindingLoader` (`accessories/render/binding`).
+
+/// Maximum custom renderer definitions kept in memory.
+pub const MAX_CUSTOM_RENDERERS: u64 = 256u64
+/// Maximum render parts inside one custom renderer definition.
+pub const MAX_CUSTOM_RENDER_PARTS: u64 = 8u64
+/// Maximum item -> renderer bindings kept in memory.
+pub const MAX_RENDERER_BINDINGS: u64 = 512u64
+
+/// One bone-attached primitive inside a data-driven `CustomRendererDef`.
+@derive(Copy)
+pub struct CustomRenderPart {
+    /// Target bone (`marrow.ATTACH_BONE_*`).
+    pub bone: u8
+    /// Render kind (`marrow.ATTACH_KIND_*`).
+    pub kind: u8
+    /// Item display context (`marrow.DISPLAY_CTX_*`).
+    pub display_ctx: u8
+    /// Flags (`marrow.ATTACH_FLAG_*`).
+    pub flags: u8
+    /// Optional override item hash (`0` uses the equipped stack).
+    pub item_override_hash: u64
+    /// Local translation X in model blocks.
+    pub tx: f32
+    /// Local translation Y in model blocks.
+    pub ty: f32
+    /// Local translation Z in model blocks.
+    pub tz: f32
+    /// Local Euler rotation X in degrees.
+    pub rx: f32
+    /// Local Euler rotation Y in degrees.
+    pub ry: f32
+    /// Local Euler rotation Z in degrees.
+    pub rz: f32
+    /// Local scale X.
+    pub sx: f32
+    /// Local scale Y.
+    pub sy: f32
+    /// Local scale Z.
+    pub sz: f32
+}
+
+/// One data-driven renderer loaded from `accessories/render/renderer/*.json`.
+pub struct CustomRendererDef {
+    /// Renderer identifier (`ns:path`).
+    pub id: str
+    /// `xxh64(id, 0)`.
+    pub id_hash: u64
+    /// When `true` and `parts` is empty, suppresses default rendering.
+    pub is_empty_renderer: bool
+    /// Bone-attached render parts.
+    pub parts: Vec<CustomRenderPart>
+}
+
+/// Registry of data-driven custom renderers and item-to-renderer bindings.
+pub struct CustomRendererRegistry {
+    /// Loaded renderer definitions (client overrides take precedence over server data).
+    pub renderers: Vec<CustomRendererDef>
+    /// `(item_hash, renderer_id_hash)` bindings from `accessories/render/binding/*.json`.
+    pub bindings: Vec<(u64, u64)>
+    /// Optional renderer ID actively watched by `/accessories rendering listen-to-renderer`.
+    pub listen_id: str
+    /// Monotonic revision incremented on every reload.
+    pub revision: u64
+}
+
+/// Creates an empty `CustomRendererRegistry`.
+pub fn custom_renderer_registry_new() -> CustomRendererRegistry {
+    CustomRendererRegistry { renderers: [], bindings: [], listen_id: "", revision: 0u64 }
+}
+
+/// Finds a `CustomRendererDef` index by `id_hash`.
+@budget(max_heap_allocs: 0)
+pub fn find_custom_renderer(reg: CustomRendererRegistry, id_hash: u64) -> Option<u64> {
+    if id_hash == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < reg.renderers.len() {
+        if reg.renderers[i].id_hash == id_hash { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a bound `renderer_id_hash` for `item_hash`.
+@budget(max_heap_allocs: 0)
+pub fn find_renderer_binding(reg: CustomRendererRegistry, item_hash: u64) -> u64 {
+    if item_hash == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while i < reg.bindings.len() {
+        let (ih, rh) = reg.bindings[i]
+        if ih == item_hash { return rh }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn parse_bone_name(s: str) -> u8 {
+    if s == "head" || s == "hat" { marrow.ATTACH_BONE_HEAD }
+    else if s == "body" || s == "torso" { marrow.ATTACH_BONE_BODY }
+    else if s == "right_arm" || s == "rightArm" { marrow.ATTACH_BONE_RIGHT_ARM }
+    else if s == "left_arm" || s == "leftArm" { marrow.ATTACH_BONE_LEFT_ARM }
+    else if s == "right_leg" || s == "rightLeg" { marrow.ATTACH_BONE_RIGHT_LEG }
+    else if s == "left_leg" || s == "leftLeg" { marrow.ATTACH_BONE_LEFT_LEG }
+    else { marrow.ATTACH_BONE_ROOT }
+}
+
+priv fn default_render_part() -> CustomRenderPart {
+    CustomRenderPart {
+        bone: marrow.ATTACH_BONE_BODY
+        kind: marrow.ATTACH_KIND_ITEM
+        display_ctx: marrow.DISPLAY_CTX_FIXED
+        flags: 0u8
+        item_override_hash: 0u64
+        tx: 0.0f32, ty: 0.0f32, tz: 0.0f32
+        rx: 180.0f32, ry: 0.0f32, rz: 0.0f32
+        sx: 0.5f32, sy: 0.5f32, sz: 0.5f32
+    }
+}
+
+priv fn read_vec3_f32(raw: [u8], mut pos: u64, def: f32) -> Option<(f32, f32, f32)> {
+    json_skip_ws(raw, mut pos)
+    if pos >= raw.len() { return .None }
+    if raw[pos] == '[' {
+        pos += 1u64
+        let .Some(x) = json_read_f64(raw, mut pos) else { return .None }
+        if !json_eat(raw, mut pos, ',') { return .None }
+        let .Some(y) = json_read_f64(raw, mut pos) else { return .None }
+        if !json_eat(raw, mut pos, ',') { return .None }
+        let .Some(z) = json_read_f64(raw, mut pos) else { return .None }
+        if !json_eat(raw, mut pos, ']') { return .None }
+        return .Some((x.to_f32(), y.to_f32(), z.to_f32()))
+    }
+    if raw[pos] == '{' {
+        pos += 1u64
+        let x: f32 = def
+        let y: f32 = def
+        let z: f32 = def
+        while pos < raw.len() && !json_eat(raw, mut pos, '}') {
+            let .Some(k) = json_read_str(raw, mut pos) else { return .None }
+            if !json_eat(raw, mut pos, ':') { return .None }
+            if k == "x" {
+                if json_read_f64(raw, mut pos) is .Some(v) { x = v.to_f32() } else { return .None }
+            } else if k == "y" {
+                if json_read_f64(raw, mut pos) is .Some(v) { y = v.to_f32() } else { return .None }
+            } else if k == "z" {
+                if json_read_f64(raw, mut pos) is .Some(v) { z = v.to_f32() } else { return .None }
+            } else if !json_skip_val(raw, mut pos, 0u32) {
+                return .None
+            }
+            let _ = json_eat(raw, mut pos, ',')
+        }
+        return .Some((x, y, z))
+    }
+    let .Some(u) = json_read_f64(raw, mut pos) else { return .None }
+    let uf: f32 = u.to_f32()
+    .Some((uf, uf, uf))
+}
+
+priv fn apply_transform_list(raw: [u8], mut part: CustomRenderPart) {
+    let pos: u64 = 0u64
+    if !json_eat(raw, mut pos, '[') { return }
+    while pos < raw.len() && !json_eat(raw, mut pos, ']') {
+        let .Some((a, b)) = json_read_raw_span(raw, mut pos) else { break }
+        let sub: [u8] = raw[a..b]
+        let sp: u64 = 0u64
+        if json_eat(sub, mut sp, '{') {
+            let ttype: str = ""
+            let bone_s: str = ""
+            let side_s: str = ""
+            let vx: f32 = 0.0f32
+            let vy: f32 = 0.0f32
+            let vz: f32 = 0.0f32
+            let has_v: bool = false
+            while sp < sub.len() && !json_eat(sub, mut sp, '}') {
+                let .Some(k) = json_read_str(sub, mut sp) else { break }
+                if !json_eat(sub, mut sp, ':') { break }
+                if k == "type" {
+                    if json_read_str(sub, mut sp) is .Some(s) { ttype = move s } else { break }
+                } else if k == "model_part" || k == "model_target" || k == "bone" || k == "part" {
+                    if json_read_str(sub, mut sp) is .Some(s) { bone_s = move s } else { break }
+                } else if k == "side" {
+                    if json_read_str(sub, mut sp) is .Some(s) { side_s = move s } else { break }
+                } else if k == "translation" || k == "translate" || k == "offset" || k == "rotation" || k == "rotate" || k == "scale" || k == "value" {
+                    let dv: f32 = if k == "scale" { 1.0f32 } else { 0.0f32 }
+                    if read_vec3_f32(sub, mut sp, dv) is .Some((x, y, z)) {
+                        vx = x; vy = y; vz = z; has_v = true
+                    } else { break }
+                } else if !json_skip_val(sub, mut sp, 0u32) {
+                    break
+                }
+                let _ = json_eat(sub, mut sp, ',')
+            }
+            if !bone_s.is_empty() {
+                part.bone = parse_bone_name(bone_s)
+            }
+            if side_s == "front" {
+                part.tz = if part.bone == marrow.ATTACH_BONE_HEAD { -0.27f32 } else { -0.15f32 }
+            } else if side_s == "back" {
+                part.tz = if part.bone == marrow.ATTACH_BONE_HEAD { 0.27f32 } else { 0.16f32 }
+                part.ry = part.ry + 180.0f32
+            } else if side_s == "top" {
+                part.ty = if part.bone == marrow.ATTACH_BONE_HEAD { -0.625f32 } else { 0.0f32 }
+            }
+            if has_v {
+                if ttype == "translation" || ttype == "accessories:translation" || ttype == "translate" {
+                    part.tx = part.tx + vx
+                    part.ty = part.ty + vy
+                    part.tz = part.tz + vz
+                } else if ttype == "rotation" || ttype == "accessories:rotation" || ttype == "rotate" {
+                    part.rx = part.rx + vx
+                    part.ry = part.ry + vy
+                    part.rz = part.rz + vz
+                } else if ttype == "scale" || ttype == "accessories:scale" {
+                    part.sx = part.sx * vx
+                    part.sy = part.sy * vy
+                    part.sz = part.sz * vz
+                }
+            }
+        }
+        let _ = json_eat(raw, mut pos, ',')
+    }
+}
+
+priv fn parse_render_fn(raw: [u8], base: CustomRenderPart, depth: u32, mut out: Vec<CustomRenderPart>) {
+    if depth > 6u32 || out.len() >= MAX_CUSTOM_RENDER_PARTS { return }
+    let pos: u64 = 0u64
+    if !json_eat(raw, mut pos, '{') { return }
+    let cur: CustomRenderPart = base
+    let ftype: str = ""
+    let has_child: bool = false
+    let child_spans: Vec<(u64, u64)> = []
+    let xform_span: Option<(u64, u64)> = .None
+    let is_flat: bool = false
+
+    while pos < raw.len() && !json_eat(raw, mut pos, '}') {
+        let .Some(k) = json_read_str(raw, mut pos) else { return }
+        if !json_eat(raw, mut pos, ':') { return }
+        if k == "type" {
+            if json_read_str(raw, mut pos) is .Some(s) { ftype = move s } else { return }
+        } else if k == "bone" || k == "model_part" || k == "model_target" {
+            if json_read_str(raw, mut pos) is .Some(s) { cur.bone = parse_bone_name(s); is_flat = true } else { return }
+        } else if k == "kind" {
+            if json_read_str(raw, mut pos) is .Some(s) {
+                if s == "wings" { cur.kind = marrow.ATTACH_KIND_WINGS; cur.rx = 0.0f32; cur.sx = 1.0f32; cur.sy = 1.0f32; cur.sz = 1.0f32 }
+                else if s == "head_banner" { cur.kind = marrow.ATTACH_KIND_HEAD_BANNER; cur.display_ctx = marrow.DISPLAY_CTX_HEAD; cur.rx = 0.0f32; cur.sx = 1.0f32; cur.sy = 1.0f32; cur.sz = 1.0f32 }
+                is_flat = true
+            } else { return }
+        } else if k == "translate" || k == "translation" {
+            if read_vec3_f32(raw, mut pos, 0.0f32) is .Some((x, y, z)) { cur.tx = x; cur.ty = y; cur.tz = z; is_flat = true } else { return }
+        } else if k == "rotate" || k == "rotation" {
+            if read_vec3_f32(raw, mut pos, 0.0f32) is .Some((x, y, z)) { cur.rx = x; cur.ry = y; cur.rz = z; is_flat = true } else { return }
+        } else if k == "scale" {
+            if read_vec3_f32(raw, mut pos, 1.0f32) is .Some((x, y, z)) { cur.sx = x; cur.sy = y; cur.sz = z; is_flat = true } else { return }
+        } else if k == "first_person_arm" {
+            if json_read_bool(raw, mut pos) is .Some(v) {
+                if v { cur.flags = cur.flags | marrow.ATTACH_FLAG_FIRST_PERSON_ARM }
+            } else { return }
+        } else if k == "arm_target" {
+            if json_read_str(raw, mut pos) is .Some(s) {
+                if s != "none" && !s.is_empty() { cur.flags = cur.flags | marrow.ATTACH_FLAG_FIRST_PERSON_ARM }
+            } else { return }
+        } else if k == "hide_cape" {
+            if json_read_bool(raw, mut pos) is .Some(v) {
+                if v { cur.flags = cur.flags | marrow.ATTACH_FLAG_HIDE_CAPE }
+            } else { return }
+        } else if k == "fullbright" {
+            if json_read_bool(raw, mut pos) is .Some(v) {
+                if v { cur.flags = cur.flags | marrow.ATTACH_FLAG_FULLBRIGHT }
+            } else { return }
+        } else if k == "item" || k == "block" || k == "stack" {
+            json_skip_ws(raw, mut pos)
+            if pos < raw.len() && raw[pos] == '"' {
+                if json_read_str(raw, mut pos) is .Some(s) {
+                    if is_valid_id_str(s, 128u64) { cur.item_override_hash = prim.id_hash_full(ensure_mc_ns(s)) }
+                } else { return }
+            } else if !json_skip_val(raw, mut pos, 0u32) { return }
+        } else if k == "transformations" {
+            if json_read_raw_span(raw, mut pos) is .Some(sp) { xform_span = .Some(sp) } else { return }
+        } else if k == "rendering_functions" || k == "functions" || k == "parts" {
+            if json_eat(raw, mut pos, '[') {
+                has_child = true
+                while pos < raw.len() && !json_eat(raw, mut pos, ']') {
+                    if json_read_raw_span(raw, mut pos) is .Some(sp) { child_spans.push(sp) } else { return }
+                    let _ = json_eat(raw, mut pos, ',')
+                }
+            } else { return }
+        } else if k == "rendering_function" || k == "function" {
+            if json_read_raw_span(raw, mut pos) is .Some(sp) {
+                has_child = true
+                child_spans.push(sp)
+            } else { return }
+        } else if !json_skip_val(raw, mut pos, 0u32) {
+            return
+        }
+        let _ = json_eat(raw, mut pos, ',')
+    }
+
+    if xform_span is .Some((xa, xb)) {
+        apply_transform_list(raw[xa..xb], mut cur)
+    }
+    if has_child {
+        for i in 0u64..child_spans.len() {
+            let (ca, cb) = child_spans[i]
+            parse_render_fn(raw[ca..cb], cur, depth + 1u32, mut out)
+        }
+        return
+    }
+    if ftype == "item" || ftype == "accessories:item" || ftype == "block" || ftype == "accessories:block" || is_flat {
+        if out.len() < MAX_CUSTOM_RENDER_PARTS {
+            cur.tx = clamp_f32(cur.tx, -8.0f32, 8.0f32)
+            cur.ty = clamp_f32(cur.ty, -8.0f32, 8.0f32)
+            cur.tz = clamp_f32(cur.tz, -8.0f32, 8.0f32)
+            cur.sx = clamp_f32(cur.sx, -8.0f32, 8.0f32)
+            cur.sy = clamp_f32(cur.sy, -8.0f32, 8.0f32)
+            cur.sz = clamp_f32(cur.sz, -8.0f32, 8.0f32)
+            out.push(cur)
+        }
+    }
+}
+
+/// Parses one `accessories/render/renderer/<id>.json` payload into a `CustomRendererDef`.
+pub fn parse_custom_renderer_json(id: str, raw: [u8]) -> Option<CustomRendererDef> {
+    let pos: u64 = 0u64
+    json_skip_ws(raw, mut pos)
+    if pos >= raw.len() || raw[pos] != '{' { return .None }
+    let parts: Vec<CustomRenderPart> = []
+    parse_render_fn(raw, default_render_part(), 0u32, mut parts)
+    let is_empty: bool = parts.is_empty()
+    .Some(CustomRendererDef {
+        id: id.clone()
+        id_hash: prim.id_hash_full(id)
+        is_empty_renderer: is_empty
+        parts: move parts
+    })
+}
+
+/// Parses one `accessories/render/binding/*.json` map (`{ "<item_id>": "<renderer_id>" }`) into `reg`.
+pub fn apply_renderer_binding_json(mut reg: CustomRendererRegistry, raw: [u8]) -> bool {
+    let pos: u64 = 0u64
+    if !json_eat(raw, mut pos, '{') { return false }
+    while pos < raw.len() && !json_eat(raw, mut pos, '}') {
+        let .Some(ik) = json_read_str(raw, mut pos) else { return false }
+        if !json_eat(raw, mut pos, ':') { return false }
+        let .Some(rv) = json_read_str(raw, mut pos) else { return false }
+        if is_valid_id_str(ik, 128u64) && is_valid_id_str(rv, 192u64) {
+            let ih: u64 = prim.id_hash_full(ensure_mc_ns(ik))
+            let rh: u64 = prim.id_hash_full(ensure_mc_ns(rv))
+            let updated: bool = false
+            for i in 0u64..reg.bindings.len() {
+                let (eh, _) = reg.bindings[i]
+                if eh == ih {
+                    reg.bindings[i] = (ih, rh)
+                    updated = true
+                    break
+                }
+            }
+            if !updated && reg.bindings.len() < MAX_RENDERER_BINDINGS {
+                reg.bindings.push((ih, rh))
+            }
+        }
+        let _ = json_eat(raw, mut pos, ',')
+    }
+    true
+}
+
+priv fn upsert_renderer(mut reg: CustomRendererRegistry, move def: CustomRendererDef) {
+    if find_custom_renderer(reg, def.id_hash) is .Some(idx) {
+        reg.renderers[idx] = move def
+    } else if reg.renderers.len() < MAX_CUSTOM_RENDERERS {
+        reg.renderers.push(move def)
+    }
+}
+
+priv fn load_renderers_from_domain(mut reg: CustomRendererRegistry, domain: u8) needs { marrow.Data } {
+    let list: Vec<(str, u32)> = list_stacked_resources(domain, "accessories/render/renderer", ".json")
+    for i in 0u64..list.len() {
+        let (res_id, depth) = (list[i].0.clone(), list[i].1)
+        if depth == 0u32 { continue }
+        let .Some(stem_id) = strip_resource_dir_id(res_id, "accessories/render/renderer/", ".json") else { continue }
+        if read_stacked_resource(domain, res_id, depth - 1u32) is .Some(bytes) {
+            if parse_custom_renderer_json(stem_id, bytes.view_of()) is .Some(def) {
+                upsert_renderer(mut reg, move def)
+            }
+        }
+    }
+    let blist: Vec<(str, u32)> = list_stacked_resources(domain, "accessories/render/binding", ".json")
+    for i in 0u64..blist.len() {
+        let (res_id, depth) = (blist[i].0.clone(), blist[i].1)
+        for li in 0u32..depth {
+            if read_stacked_resource(domain, res_id, li) is .Some(bytes) {
+                let _ = apply_renderer_binding_json(mut reg, bytes.view_of())
+            }
+        }
+    }
+}
+
+/// Reloads `CustomRendererLoader` (server data, then client resource overrides) and `RendererBindingLoader`.
+pub fn reload_custom_renderers(mut reg: CustomRendererRegistry) needs { marrow.Data } {
+    reg.renderers.clear()
+    reg.bindings.clear()
+    load_renderers_from_domain(mut reg, marrow.DATA_DOMAIN_SERVER)
+    load_renderers_from_domain(mut reg, marrow.DATA_DOMAIN_CLIENT)
+    reg.revision += 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) { 0.0f32 }
+    else if v < lo { lo }
+    else if v > hi { hi }
+    else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn worn_bone_to_sdk(b: WornBone) -> u8 {
+    match b {
+        .Head => marrow.ATTACH_BONE_HEAD,
+        .Body => marrow.ATTACH_BONE_BODY,
+        .RightArm => marrow.ATTACH_BONE_RIGHT_ARM,
+        .LeftArm => marrow.ATTACH_BONE_LEFT_ARM,
+        .RightLeg => marrow.ATTACH_BONE_RIGHT_LEG,
+        .LeftLeg => marrow.ATTACH_BONE_LEFT_LEG,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_default_render_disabled(cfg: Config, slot_name: str, is_block: bool) -> bool {
+    let i: u64 = 0u64
+    while i < cfg.client.disabled_default_renders.len() {
+        let t: TargetType = cfg.client.disabled_default_renders[i].target_type
+        if cfg.client.disabled_default_renders[i].slot_type == slot_name {
+            match t {
+                .All => return true,
+                .Block => if is_block { return true },
+                .Item => if !is_block { return true },
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compute_hover_style(
+    cfg: Config,
+    has_hover: bool,
+    is_hovered: bool,
+    tick: u64,
+) -> (u8, u32) {
+    if !has_hover {
+        return (0u8, 0xFFFF_FFFFu32)
+    }
+    if is_hovered {
+        let fl: u8 = if cfg.screen.hovered.brighten_hovered { marrow.ATTACH_FLAG_FULLBRIGHT } else { 0u8 }
+        if cfg.screen.hovered.cycle_brightness {
+            // Smooth triangle-wave brightness pulse in [168, 255] over 20 ticks.
+            let phase: u64 = tick % 20u64
+            let tri: u64 = if phase < 10u64 { phase } else { 20u64 - phase }
+            let c: u32 = (168u64 + (tri * 87u64) / 10u64).to_u32()
+            let rgba: u32 = (c << 24u32) | (c << 16u32) | (c << 8u32) | 0xFFu32
+            return (fl, rgba)
+        }
+        return (fl, 0xFFFF_FFFFu32)
+    }
+    if !cfg.screen.unhovered.render_unhovered {
+        return (0u8, 0x0000_0000u32)
+    }
+    if cfg.screen.unhovered.darken_unhovered {
+        let br: f32 = clamp_f32(cfg.screen.unhovered.darkened_brightness, 0.05f32, 1.0f32)
+        let op: f32 = clamp_f32(cfg.screen.unhovered.darkened_opacity, 0.0f32, 1.0f32)
+        let c: u32 = std.f32.floor(br * 255.0f32 + 0.5f32).to_u32()
+        let a: u32 = if op <= 0.01f32 { 0u32 } else { std.f32.floor(op * 255.0f32 + 0.5f32).to_u32() }
+        return (0u8, (c << 24u32) | (c << 16u32) | (c << 8u32) | a)
+    }
+    (0u8, 0xFFFF_FFFFu32)
+}
+
+/// Builds up to `MAX_ENTITY_ATTACHMENTS` (32) retained 3D `EntityAttachment`s for `holder`.
+pub fn build_entity_attachments(
+    holder: EntityHolder,
+    cfg: Config,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    rnd_reg: CustomRendererRegistry,
+    has_hover: bool,
+    hovered_slot_hash: u64,
+    hovered_slot_index: u32,
+    tick: u64,
+) -> Vec<marrow.EntityAttachment> {
+    let out: Vec<marrow.EntityAttachment> = []
+    let show_cos: bool = cfg.client.show_cosmetic_accessories
+    for ci in 0u64..holder.containers.len() {
+        let sh: u64 = holder.containers[ci].slot_hash
+        if is_cosmetic_armor_slot_hash(sh) { continue }
+        let sname: str = holder.containers[ci].slot_name
+        for si in 0u64..holder.containers[ci].items.len() {
+            if out.len() >= marrow.MAX_ENTITY_ATTACHMENTS { return out }
+            if !container_should_render(holder.containers[ci], si) { continue }
+            let st: AccessoryStack = container_rendered_stack(holder.containers[ci], si, show_cos)
+            if stack_is_empty(st) || stack_is_poisoned(st) { continue }
+            let is_hov: bool = has_hover && sh == hovered_slot_hash && si.to_u32() == hovered_slot_index
+            let (hov_flags, tint) = compute_hover_style(cfg, has_hover, is_hov, tick)
+            if (tint & 0xFFu32) == 0u32 { continue }
+            push_stack_attachments(st, sh, sname, si.to_u32(), cfg, vt, comps, rnd_reg, hov_flags, tint, 0u32, mut out)
+        }
+    }
+    out
+}
+
+priv fn push_stack_attachments(
+    st: AccessoryStack,
+    sh: u64,
+    sname: str,
+    index: u32,
+    cfg: Config,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    rnd_reg: CustomRendererRegistry,
+    hov_flags: u8,
+    tint: u32,
+    depth: u32,
+    mut out: Vec<marrow.EntityAttachment>,
+) {
+    if depth > 2u32 || out.len() >= marrow.MAX_ENTITY_ATTACHMENTS { return }
+    let comp_rid_hash: u64 = 0u64
+    let comp_disable_def: bool = false
+    let comp_idx: Option<u64> = if st.comp_id != 0u32 { component_store_find(comps, st.comp_id) } else { .None }
+    if comp_idx is .Some(ei) {
+        if !comps.entries[ei].custom_renderer_id.is_empty() {
+            comp_rid_hash = prim.id_hash_full(ensure_mc_ns(comps.entries[ei].custom_renderer_id))
+        }
+        comp_disable_def = comps.entries[ei].disable_default_render
+    }
+    let rid_hash: u64 = if comp_rid_hash != 0u64 { comp_rid_hash } else { find_renderer_binding(rnd_reg, st.item_hash) }
+    let used_custom: bool = false
+    if rid_hash != 0u64 {
+        if find_custom_renderer(rnd_reg, rid_hash) is .Some(ri) {
+            if rnd_reg.renderers[ri].is_empty_renderer {
+                if !cfg.client.force_null_render_replacement {
+                    used_custom = true
+                }
+            } else {
+                used_custom = true
+                for pi in 0u64..rnd_reg.renderers[ri].parts.len() {
+                    if out.len() >= marrow.MAX_ENTITY_ATTACHMENTS { break }
+                    let p: CustomRenderPart = rnd_reg.renderers[ri].parts[pi]
+                    let ih: u64 = if p.item_override_hash != 0u64 { p.item_override_hash } else { st.item_hash }
+                    let mid: u32 = if p.item_override_hash != 0u64 { 0u32 } else { st.meta_id }
+                    out.push(marrow.EntityAttachment {
+                        bone: p.bone
+                        kind: p.kind
+                        display_ctx: p.display_ctx
+                        flags: (p.flags | hov_flags) & marrow.ATTACH_FLAG_MASK
+                        item_hash: ih
+                        meta_id: mid
+                        tx: p.tx, ty: p.ty, tz: p.tz
+                        rx: p.rx, ry: p.ry, rz: p.rz
+                        sx: p.sx, sy: p.sy, sz: p.sz
+                        tint_rgba: tint
+                    })
+                }
+            }
+        }
+    }
+
+    if !used_custom && !comp_disable_def {
+        let spec_hide: bool = match validator_find_spec(vt, st.item_hash) {
+            .Some(sp) => sp.hide_default_render,
+            .None => false,
+        }
+        if !spec_hide || cfg.client.force_null_render_replacement {
+            let h_hat: u64 = prim.id_hash_full(SLOT_HAT)
+            let h_cape: u64 = prim.id_hash_full(SLOT_CAPE)
+            let h_wrist: u64 = prim.id_hash_full(SLOT_WRIST)
+            let h_hand: u64 = prim.id_hash_full(SLOT_HAND)
+            let h_ring: u64 = prim.id_hash_full(SLOT_RING)
+            if stack_is_glider(st) {
+                out.push(marrow.EntityAttachment {
+                    bone: marrow.ATTACH_BONE_BODY
+                    kind: marrow.ATTACH_KIND_WINGS
+                    display_ctx: marrow.DISPLAY_CTX_NONE
+                    flags: (marrow.ATTACH_FLAG_HIDE_CAPE | hov_flags) & marrow.ATTACH_FLAG_MASK
+                    item_hash: st.item_hash
+                    meta_id: st.meta_id
+                    tx: 0.0f32, ty: 0.0f32, tz: 0.0f32
+                    rx: 0.0f32, ry: 0.0f32, rz: 0.0f32
+                    sx: 1.0f32, sy: 1.0f32, sz: 1.0f32
+                    tint_rgba: tint
+                })
+            } else if stack_is_banner(st) && sh == h_hat {
+                out.push(marrow.EntityAttachment {
+                    bone: marrow.ATTACH_BONE_HEAD
+                    kind: marrow.ATTACH_KIND_HEAD_BANNER
+                    display_ctx: marrow.DISPLAY_CTX_HEAD
+                    flags: hov_flags & marrow.ATTACH_FLAG_MASK
+                    item_hash: st.item_hash
+                    meta_id: st.meta_id
+                    tx: 0.0f32, ty: 0.0f32, tz: 0.0f32
+                    rx: 0.0f32, ry: 0.0f32, rz: 0.0f32
+                    sx: 1.0f32, sy: 1.0f32, sz: 1.0f32
+                    tint_rgba: tint
+                })
+            } else if !is_default_render_disabled(cfg, sname, false) {
+                let wa: WornAttachment = default_worn_attachment(sh, index, false)
+                let fl: u8 = hov_flags
+                if sh == h_cape { fl = fl | marrow.ATTACH_FLAG_HIDE_CAPE }
+                if sh == h_wrist || sh == h_hand || sh == h_ring {
+                    fl = fl | marrow.ATTACH_FLAG_FIRST_PERSON_ARM
+                }
+                out.push(marrow.EntityAttachment {
+                    bone: worn_bone_to_sdk(wa.bone)
+                    kind: marrow.ATTACH_KIND_ITEM
+                    display_ctx: marrow.DISPLAY_CTX_FIXED
+                    flags: fl & marrow.ATTACH_FLAG_MASK
+                    item_hash: st.item_hash
+                    meta_id: st.meta_id
+                    tx: wa.tx, ty: wa.ty, tz: wa.tz
+                    rx: wa.rx_deg, ry: wa.ry_deg, rz: wa.rz_deg
+                    sx: wa.scale, sy: wa.scale, sz: wa.scale
+                    tint_rgba: tint
+                })
+            }
+        }
+    }
+
+    // Render nested accessories (e.g. bundled items inside `accessories:nested_accessories`).
+    if comp_idx is .Some(ei) {
+        for ni in 0u64..comps.entries[ei].nested.len() {
+            if out.len() >= marrow.MAX_ENTITY_ATTACHMENTS { break }
+            let inner: AccessoryStack = comps.entries[ei].nested[ni]
+            if !stack_is_empty(inner) {
+                push_stack_attachments(inner, sh, sname, index + ni.to_u32() + 1u32, cfg, vt, comps, rnd_reg, hov_flags, tint, depth + 1u32, mut out)
+            }
+        }
+    }
+}
+
+/// Pushes retained 3D attachments and cosmetic armor/body/saddle overrides for one entity to `marrow.Gpu`.
+pub fn sync_entity_wearables_gpu(
+    mc_entity_id: u32,
+    holder: EntityHolder,
+    cfg: Config,
+    vt: ValidatorTable,
+    comps: ComponentStore,
+    rnd_reg: CustomRendererRegistry,
+    has_hover: bool,
+    hovered_slot_hash: u64,
+    hovered_slot_index: u32,
+    tick: u64,
+) needs { marrow.Gpu } {
+    if mc_entity_id == 0u32 { return }
+    let eid: ai.EntityId = live_entity_id(mc_entity_id)
+    let atts: Vec<marrow.EntityAttachment> = build_entity_attachments(
+        holder, cfg, vt, comps, rnd_reg, has_hover, hovered_slot_hash, hovered_slot_index, tick,
+    )
+    let _ = marrow.Gpu.entity_attachments_set(eid, atts.view_of())
+
+    let eq_slots: [u8; 6] = [
+        marrow.ENTITY_ARMOR_FEET,
+        marrow.ENTITY_ARMOR_LEGS,
+        marrow.ENTITY_ARMOR_CHEST,
+        marrow.ENTITY_ARMOR_HEAD,
+        marrow.ENTITY_ARMOR_BODY,
+        marrow.ENTITY_SADDLE,
+    ]
+    let show_cos: bool = cfg.client.show_cosmetic_accessories
+    for i in 0u64..6u64 {
+        let eq: u8 = eq_slots[i]
+        let ieq: u8 = entity_equip_slot_to_item_equip(eq)
+        match holder_cosmetic_armor_override(holder, ieq, show_cos) {
+            .None => {
+                let _ = marrow.Gpu.entity_equip_override(eid, eq, marrow.EQUIP_OVERRIDE_CLEAR, 0u64, 0u32)
+            },
+            .Some(ov) => {
+                if stack_is_empty(ov) {
+                    let _ = marrow.Gpu.entity_equip_override(eid, eq, marrow.EQUIP_OVERRIDE_HIDE, 0u64, 0u32)
+                } else {
+                    let _ = marrow.Gpu.entity_equip_override(eid, eq, marrow.EQUIP_OVERRIDE_REPLACE, ov.item_hash, ov.meta_id)
+                }
+            },
+        }
+    }
+}

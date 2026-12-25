@@ -200,7 +200,7 @@ pub const STACK_FLAG_TAG_GLIDER: u16 = 1u16 << 11u16
 pub const STACK_FLAG_TAG_TOTEM: u16 = 1u16 << 12u16
 /// `AccessoryStack.flags`: item is in `#accessories:any` or `#accessories:all`.
 pub const STACK_FLAG_TAG_ANY: u16 = 1u16 << 13u16
-/// `AccessoryStack.flags`: JVM-originated `meta_id` loaded from a prior session without `MCP1` bytes (locked from lossy extraction until `GAP-ACC-08`).
+/// `AccessoryStack.flags`: legacy `meta_id` loaded without embedded `MCP1` bytes (locked from lossy extraction).
 pub const STACK_FLAG_META_UNRESOLVED: u16 = 1u16 << 14u16
 /// Bitmask of all assigned `STACK_FLAG_*` bits.
 pub const STACK_FLAG_MASK: u16 = 0x7FFFu16
@@ -1115,7 +1115,7 @@ pub enum WornBone {
     LeftLeg
 }
 
-/// Bone-relative transform for a worn accessory (ready for `GAP-ACC-03` entity render layer).
+/// Bone-relative transform for a worn accessory submitted via `Gpu.entity_attachments_set`.
 @derive(Copy)
 pub struct WornAttachment {
     /// Target `HumanoidModel` bone.
@@ -1143,29 +1143,31 @@ pub struct WornAttachment {
 pub fn default_worn_attachment(slot_hash: u64, index: u32, is_block: bool) -> WornAttachment {
     let right: bool = (index % 2u32) == 0u32
     let blk_scale: f32 = if is_block { 0.5f32 } else { 0.625f32 }
+    // LivingEntityRenderer model space is Y-down with front at -Z; rx_deg = 180
+    // matches upstream ModelTransformOps (Axis.XP.rotationDegrees(180)) so items sit upright.
     if slot_hash == prim.id_hash_full(SLOT_HAT) {
-        WornAttachment { bone: .Head, tx: 0.0f32, ty: -0.5f32, tz: 0.0f32, rx_deg: 0.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: if is_block { 1.0f32 } else { 0.75f32 }, special_kind: 0u8 }
+        WornAttachment { bone: .Head, tx: 0.0f32, ty: -0.625f32, tz: 0.0f32, rx_deg: 180.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: if is_block { 0.625f32 } else { 0.5f32 }, special_kind: 0u8 }
     } else if slot_hash == prim.id_hash_full(SLOT_FACE) {
-        WornAttachment { bone: .Head, tx: 0.0f32, ty: -0.25f32, tz: -0.26f32, rx_deg: 0.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.625f32, special_kind: 0u8 }
+        WornAttachment { bone: .Head, tx: 0.0f32, ty: -0.25f32, tz: -0.27f32, rx_deg: 180.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.5f32, special_kind: 0u8 }
     } else if slot_hash == prim.id_hash_full(SLOT_NECKLACE) {
-        WornAttachment { bone: .Body, tx: 0.0f32, ty: 0.15f32, tz: -0.14f32, rx_deg: 0.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.5f32, special_kind: 0u8 }
+        WornAttachment { bone: .Body, tx: 0.0f32, ty: 0.18f32, tz: -0.20f32, rx_deg: 180.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.45f32, special_kind: 0u8 }
     } else if slot_hash == prim.id_hash_full(SLOT_BACK) || slot_hash == prim.id_hash_full(SLOT_CAPE) {
-        WornAttachment { bone: .Body, tx: 0.0f32, ty: 0.35f32, tz: 0.16f32, rx_deg: 0.0f32, ry_deg: 180.0f32, rz_deg: 0.0f32, scale: if is_block { 0.75f32 } else { 0.85f32 }, special_kind: 0u8 }
+        WornAttachment { bone: .Body, tx: 0.0f32, ty: 0.35f32, tz: 0.16f32, rx_deg: 180.0f32, ry_deg: 180.0f32, rz_deg: 0.0f32, scale: if is_block { 0.65f32 } else { 0.75f32 }, special_kind: 0u8 }
     } else if slot_hash == prim.id_hash_full(SLOT_BELT) {
-        WornAttachment { bone: .Body, tx: 0.0f32, ty: 0.65f32, tz: -0.14f32, rx_deg: 0.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: blk_scale, special_kind: 0u8 }
+        WornAttachment { bone: .Body, tx: 0.0f32, ty: 0.65f32, tz: -0.20f32, rx_deg: 180.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: blk_scale * 0.8f32, special_kind: 0u8 }
     } else if slot_hash == prim.id_hash_full(SLOT_WRIST) {
-        WornAttachment { bone: if right { .RightArm } else { .LeftArm }, tx: 0.0f32, ty: 0.45f32, tz: 0.0f32, rx_deg: 0.0f32, ry_deg: 90.0f32, rz_deg: 0.0f32, scale: 0.4f32, special_kind: 0u8 }
+        WornAttachment { bone: if right { .RightArm } else { .LeftArm }, tx: if right { -0.06f32 } else { 0.06f32 }, ty: 0.42f32, tz: -0.14f32, rx_deg: 180.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.35f32, special_kind: 0u8 }
     } else if slot_hash == prim.id_hash_full(SLOT_HAND) {
-        WornAttachment { bone: if right { .RightArm } else { .LeftArm }, tx: 0.0f32, ty: 0.6f32, tz: 0.0f32, rx_deg: 0.0f32, ry_deg: 90.0f32, rz_deg: 0.0f32, scale: 0.45f32, special_kind: 0u8 }
+        WornAttachment { bone: if right { .RightArm } else { .LeftArm }, tx: if right { -0.06f32 } else { 0.06f32 }, ty: 0.56f32, tz: -0.14f32, rx_deg: 180.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.38f32, special_kind: 0u8 }
     } else if slot_hash == prim.id_hash_full(SLOT_RING) {
-        WornAttachment { bone: if right { .RightArm } else { .LeftArm }, tx: 0.0f32, ty: 0.62f32, tz: -0.06f32, rx_deg: 0.0f32, ry_deg: 90.0f32, rz_deg: 0.0f32, scale: 0.25f32, special_kind: 0u8 }
+        WornAttachment { bone: if right { .RightArm } else { .LeftArm }, tx: if right { -0.06f32 } else { 0.06f32 }, ty: 0.58f32, tz: -0.14f32, rx_deg: 180.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.25f32, special_kind: 0u8 }
     } else if slot_hash == prim.id_hash_full(SLOT_ANKLET) {
-        WornAttachment { bone: if right { .RightLeg } else { .LeftLeg }, tx: 0.0f32, ty: 0.55f32, tz: 0.0f32, rx_deg: 0.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.4f32, special_kind: 0u8 }
+        WornAttachment { bone: if right { .RightLeg } else { .LeftLeg }, tx: 0.0f32, ty: 0.55f32, tz: -0.14f32, rx_deg: 180.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.35f32, special_kind: 0u8 }
     } else if slot_hash == prim.id_hash_full(SLOT_SHOES) {
-        WornAttachment { bone: if right { .RightLeg } else { .LeftLeg }, tx: 0.0f32, ty: 0.68f32, tz: 0.0f32, rx_deg: 0.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.5f32, special_kind: 0u8 }
+        WornAttachment { bone: if right { .RightLeg } else { .LeftLeg }, tx: 0.0f32, ty: 0.68f32, tz: -0.15f32, rx_deg: 180.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.42f32, special_kind: 0u8 }
     } else {
-        // charm and any custom slot default to hip/body side
-        WornAttachment { bone: .Body, tx: if right { -0.2f32 } else { 0.2f32 }, ty: 0.62f32, tz: -0.14f32, rx_deg: 0.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.35f32, special_kind: 0u8 }
+        // charm and any custom slot default to front-hip/chest side
+        WornAttachment { bone: .Body, tx: if right { -0.17f32 } else { 0.17f32 }, ty: 0.55f32, tz: -0.21f32, rx_deg: 180.0f32, ry_deg: 0.0f32, rz_deg: 0.0f32, scale: 0.44f32, special_kind: 0u8 }
     }
 }
 
@@ -1305,4 +1307,81 @@ pub fn split_csv(raw: str, max_items: u64) -> Vec<str> {
         }
     }
     out
+}
+
+/// Encodes a Minecraft 32-bit entity ID into Marrow's live `ai.EntityId` bit layout (`(1 << 32) | id`).
+@budget(max_heap_allocs: 0)
+pub fn live_entity_bits(mc_entity_id: u32) -> u64 {
+    if mc_entity_id == 0u32 { 0u64 } else { (1u64 << 32u64) | mc_entity_id.to_u64() }
+}
+
+/// Wraps a Minecraft 32-bit entity ID as a live `ai.EntityId`.
+@budget(max_heap_allocs: 0)
+pub fn live_entity_id(mc_entity_id: u32) -> ai.EntityId {
+    ai.EntityId { bits: live_entity_bits(mc_entity_id) }
+}
+
+/// Maps a Marrow `ENTITY_ARMOR_*` / `ENTITY_SADDLE` slot code (`2..=7`) to `ITEM_EQUIP_*`.
+@budget(max_heap_allocs: 0)
+pub fn entity_equip_slot_to_item_equip(eq_slot: u8) -> u8 {
+    if eq_slot == marrow.ENTITY_ARMOR_FEET { marrow.ITEM_EQUIP_FEET }
+    else if eq_slot == marrow.ENTITY_ARMOR_LEGS { marrow.ITEM_EQUIP_LEGS }
+    else if eq_slot == marrow.ENTITY_ARMOR_CHEST { marrow.ITEM_EQUIP_CHEST }
+    else if eq_slot == marrow.ENTITY_ARMOR_HEAD { marrow.ITEM_EQUIP_HEAD }
+    else if eq_slot == marrow.ENTITY_ARMOR_BODY { marrow.ITEM_EQUIP_BODY }
+    else if eq_slot == marrow.ENTITY_SADDLE { marrow.ITEM_EQUIP_SADDLE }
+    else { marrow.ITEM_EQUIP_NONE }
+}
+
+/// Replaces colons and invalid path characters with `_` so a slot name fits inside an `Identifier` path.
+pub fn sanitize_id_path_segment(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/'
+        if ok {
+            b.push_byte(c)
+        } else if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte('_')
+        }
+    }
+    match (try b.to_str()) {
+        .Ok { value } => move value,
+        .Err { error: _ } => "slot",
+    }
+}
+
+/// Ensures `raw` is a valid namespaced Minecraft `Identifier` (`ns:path`) for `AttributeModifier`.
+pub fn sanitize_modifier_id(raw: str) -> str {
+    if raw.is_empty() { return "accessories:modifier" }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + 12u64)
+    let has_colon: bool = is_unique_slot_name(raw)
+    if !has_colon {
+        b.push_str("accessories:")
+    }
+    let seen_colon: bool = !has_colon
+    for i in 0u64..raw.len() {
+        let c: u8 = raw.byte(i)
+        if c == ':' && !seen_colon {
+            b.push_byte(':')
+            seen_colon = true
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || (seen_colon && c == '/') {
+            b.push_byte(c)
+        } else if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte('_')
+        }
+    }
+    match (try b.to_str()) {
+        .Ok { value } => if value.is_empty() { "accessories:modifier" } else { move value },
+        .Err { error: _ } => "accessories:modifier",
+    }
+}
+
+/// Normalizes a possibly-bare identifier to `minecraft:<id>` (or keeps `ns:path` as-is).
+pub fn ensure_mc_ns(raw: str) -> str {
+    if is_unique_slot_name(raw) { raw.clone() } else { "minecraft:$raw" }
 }

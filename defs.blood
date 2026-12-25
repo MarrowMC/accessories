@@ -2,7 +2,9 @@ namespace accessories
 
 // Declarative MCNT content registration for Accessories.
 // Upstream Accessories adds zero blocks, zero items, and zero entities; it
-// registers two keybinds in category `accessories:main` (default GLFW H = 72).
+// registers two keybinds in category `accessories:main` (default GLFW H = 72),
+// the `accessories:keep_accessory_inventory` boolean game rule, and the
+// `accessories:equip_accessory` / `accessories:unequip_accessory` triggers.
 
 /// Minecraft resource namespace shared by all Accessories assets, data, and tags.
 pub const RES_NS: str = "accessories"
@@ -19,7 +21,43 @@ pub const KEYBIND_OPEN_OTHERS_PATH: str = "open_others_accessories_screen"
 /// Default GLFW key code for both upstream Accessories keybinds (`GLFW_KEY_H = 72`).
 pub const KEYBIND_DEFAULT_KEY: u32 = marrow.KEY_H
 
-/// Registers Accessories' `TBL_KEYBIND` entries into `pack` for `marrow fuse` MCNT harvesting.
+/// Game rule path for keeping equipped accessories on death (`accessories:keep_accessory_inventory`).
+pub const GAME_RULE_KEEP_ACC_PATH: str = "keep_accessory_inventory"
+
+/// Full game rule identifier for keeping equipped accessories on death.
+pub const GAME_RULE_KEEP_ACC_ID: str = "accessories:keep_accessory_inventory"
+
+/// Advancement criterion trigger path fired when a player equips an accessory.
+pub const TRIGGER_EQUIP_PATH: str = "equip_accessory"
+
+/// Advancement criterion trigger path fired when a player unequips an accessory.
+pub const TRIGGER_UNEQUIP_PATH: str = "unequip_accessory"
+
+/// Returns the `MCNT` keybind `id_hash` for `accessories:open_accessories_screen`.
+@budget(max_heap_allocs: 0)
+pub fn open_screen_keybind_hash() -> u64 {
+    content.id_hash(RES_NS, KEYBIND_OPEN_SCREEN_PATH)
+}
+
+/// Returns the `MCNT` keybind `id_hash` for `accessories:open_others_accessories_screen`.
+@budget(max_heap_allocs: 0)
+pub fn open_others_keybind_hash() -> u64 {
+    content.id_hash(RES_NS, KEYBIND_OPEN_OTHERS_PATH)
+}
+
+/// Returns the `MCRT` trigger `id_hash` for `accessories:equip_accessory`.
+@budget(max_heap_allocs: 0)
+pub fn equip_trigger_hash() -> u64 {
+    content.id_hash(RES_NS, TRIGGER_EQUIP_PATH)
+}
+
+/// Returns the `MCRT` trigger `id_hash` for `accessories:unequip_accessory`.
+@budget(max_heap_allocs: 0)
+pub fn unequip_trigger_hash() -> u64 {
+    content.id_hash(RES_NS, TRIGGER_UNEQUIP_PATH)
+}
+
+/// Registers Accessories' keybinds, game rule, and criterion triggers into `pack` for `marrow fuse`.
 pub fn register_content(mut pack: content.ContentPackBuilder) {
     pack.add_keybind(RES_NS, KEYBIND_OPEN_SCREEN_PATH, KEYBIND_CATEGORY_MAIN, content.KeybindDef {
         id_hash: 0u64
@@ -41,4 +79,7 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
         mod_mask: 0u16
         context: content.KEYCTX_INGAME
     })
+    pack.add_game_rule_bool(RES_NS, GAME_RULE_KEEP_ACC_PATH, content.GAME_RULE_CAT_PLAYER, false)
+    pack.add_criterion_trigger(RES_NS, TRIGGER_EQUIP_PATH)
+    pack.add_criterion_trigger(RES_NS, TRIGGER_UNEQUIP_PATH)
 }

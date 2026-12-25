@@ -1,21 +1,22 @@
 namespace accessories
 
-// Public, mod-agnostic cross-mod API contract (`accessories.api@1`) for
-// downstream Marrow wearable and grave mods (`inmis`, `artifacts`,
-// `ironjetpacks`, `yigd`, etc.).
-//
-// Why a versioned binary IPC contract in addition to typed Blood structs:
-// In Marrow `snap-8a9777f1`, `Core.state_handle_get()` is strictly scoped to
-// the calling `mod_slot` (`packages/runtime/loader.blood:4110`), Blood has zero
-// global mutable state, and `marrow fuse --sandbox` forbids importing another
-// mod's `package.blood` (`cli/sandbox.blood:97`). Calling `accessories`'s
-// `StateLease` from `inmis`'s hook would read (and clear!) `inmis`'s own slot.
-// Once `GAP-ACC-01` (`Core.service_call` + `on_service_call`) lands in Marrow
-// core, `on_service_call` forwards straight into `handle_api_call` with zero
-// protocol changes.
+// Public, mod-agnostic cross-mod API contract (`accessories.api.v1`) and event
+// topic (`accessories.events.v1`) for downstream Marrow wearable and grave mods
+// (`inmis`, `artifacts`, `ironjetpacks`, `yigd`, etc.), dispatched live
+// through `Core.service_call` -> `on_service_call` and `Core.service_emit`.
 
 /// Canonical `provides` token and inter-mod service identifier.
 pub const API_SERVICE_ID: str = "accessories.api.v1"
+
+/// Canonical `Core.service_subscribe` / `Core.service_emit` topic for lifecycle events.
+pub const API_EVENTS_TOPIC_ID: str = "accessories.events.v1"
+
+/// Event topic opcode: primary accessory slot changed (`uuid(16) + slot_hash(8) + index(4) + old_stack + new_stack`).
+pub const API_EV_SLOT_CHANGED: u16 = 1u16
+/// Event topic opcode: entity died before accessory drops spawn (`uuid(16) + flags(1: bit0=keep_inv, bit1=keep_acc, bit2=is_player)`). Reply `[1]` to claim drops.
+pub const API_EV_BEFORE_DEATH: u16 = 2u16
+/// Event topic opcode: accessory totem about to activate (`uuid(16) + item_hash(8) + meta_id(4)`). Reply `[0]` to deny activation.
+pub const API_EV_TOTEM_ACTIVATE: u16 = 3u16
 
 /// Version byte for `accessories.api@1` frames.
 pub const API_VERSION: u8 = 1u8
@@ -644,4 +645,41 @@ pub fn handle_api_call(
     }
 
     encode_err(API_STATUS_BAD_REQ)
+}
+
+/// Encodes an `API_EV_SLOT_CHANGED` topic payload for `Core.service_emit`.
+pub fn encode_ev_slot_changed(uuid: Uuid128, ch: SlotChangeEvent) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    b.push_byte(API_VERSION)
+    b.push_u64_le(uuid.hi)
+    b.push_u64_le(uuid.lo)
+    b.push_u64_le(ch.slot_hash)
+    b.push_u32_le(ch.index)
+    bw_put_stack(mut b, ch.old_stack)
+    bw_put_stack(mut b, ch.new_stack)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes an `API_EV_BEFORE_DEATH` topic payload for `Core.service_emit`.
+pub fn encode_ev_before_death(uuid: Uuid128, keep_inv: bool, keep_acc: bool, is_player: bool) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(18u64)
+    b.push_byte(API_VERSION)
+    b.push_u64_le(uuid.hi)
+    b.push_u64_le(uuid.lo)
+    let fl: u8 = (if keep_inv { 1u8 } else { 0u8 })
+        | (if keep_acc { 2u8 } else { 0u8 })
+        | (if is_player { 4u8 } else { 0u8 })
+    b.push_byte(fl)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes an `API_EV_TOTEM_ACTIVATE` topic payload for `Core.service_emit`.
+pub fn encode_ev_totem_activate(uuid: Uuid128, item_hash: u64, meta_id: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(29u64)
+    b.push_byte(API_VERSION)
+    b.push_u64_le(uuid.hi)
+    b.push_u64_le(uuid.lo)
+    b.push_u64_le(item_hash)
+    b.push_u32_le(meta_id)
+    std.bytes.Bytes.into_vec(move b)
 }
