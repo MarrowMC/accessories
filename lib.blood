@@ -1136,6 +1136,7 @@ pub fn on_server_tick() needs { marrow.Core, marrow.Save, marrow.Assets, marrow.
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     let tick: u64 = marrow.Core.tick()
+    drain_c2s_packets(mut sl[0u64], false)
     reload_datapacks_if_changed(mut sl[0u64], false)
     flush_all_pending_deaths(mut sl[0u64])
     if !sl[0u64].catalog.loaded {
@@ -1306,24 +1307,35 @@ priv fn st_on_item_action(
 
 /// Drains and validates all inbound server-authoritative `accessories:c2s` packets.
 pub fn on_net_c2s() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
-    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let .Some(lease) = claim_state() else { return }
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    drain_c2s_packets(mut sl[0u64], true)
+}
+
+priv fn drain_c2s_packets(
+    mut st: LiveState,
+    force_first: bool,
+) needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
     let ch: u64 = chan_c2s()
+    let empty: [u8; 0] = []
+    if !force_first && marrow.Net.peek(ch, mut empty).is_none() {
+        return
+    }
     let tick: u64 = marrow.Core.tick()
     let processed: u32 = 0u32
-    while processed < 128u32 {
-        let .Some((sender_id, plen)) = marrow.Net.recv(ch, mut sl[0u64].c2s_buf.view_of_mut()) else {
+    while processed < 512u32 {
+        let .Some((sender_id, plen)) = marrow.Net.recv(ch, mut st.c2s_buf.view_of_mut()) else {
             break
         }
         processed += 1u32
         if sender_id == 0u32 || plen.to_u64() > MAX_C2S_BYTES { continue }
-        if !rate_limiter_allow(mut sl[0u64].rate_limiter, sender_id, tick) { continue }
-        let .Some(pkt) = decode_c2s(sl[0u64].c2s_buf.view_of()[0u64..plen.to_u64()]) else {
+        if !rate_limiter_allow(mut st.rate_limiter, sender_id, tick) { continue }
+        let .Some(pkt) = decode_c2s(st.c2s_buf.view_of()[0u64..plen.to_u64()]) else {
             marrow.Core.log(.Warn, "[Accessories] Rejected malformed C2S packet from player $sender_id ($plen B).")
             continue
         }
-        handle_c2s_packet(mut sl[0u64], sender_id, move pkt)
+        handle_c2s_packet(mut st, sender_id, move pkt)
     }
 }
 
@@ -1838,20 +1850,44 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.A
 }
 
 /// Drains inbound `accessories:s2c` packets on the client.
+/// Uses `claim_state()` so an uninitialized box never drops early join packets;
+/// `on_client_tick` and `on_hud_2d` also sweep via zero-alloc `Net.peek` so
+/// packets held across edge-triggered `HOOK_NET_S2C` (e.g. `.Busy` lease,
+/// `local_id == 0` during join, or bursts above the per-call cap) never age out.
 pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.Data } {
-    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let .Some(lease) = claim_state() else { return }
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    drain_s2c_packets(mut sl[0u64], true)
+}
+
+priv fn drain_s2c_packets(
+    mut st: LiveState,
+    force_first: bool,
+) needs { marrow.Net, marrow.Ui, marrow.Data } {
     let ch: u64 = chan_s2c()
+    let empty: [u8; 0] = []
     let processed: u32 = 0u32
-    while processed < 128u32 {
-        let .Some((_sender, plen)) = marrow.Net.recv(ch, mut sl[0u64].s2c_buf.view_of_mut()) else {
+    while processed < 1024u32 {
+        let want: u64 = match marrow.Net.peek(ch, mut empty) {
+            .Some(meta) => {
+                let pl: u64 = meta.payload_len.to_u64()
+                if pl > MAX_S2C_BYTES { 0u64 } else { pl }
+            },
+            .None => {
+                if !force_first || processed > 0u32 { break }
+                MAX_S2C_BYTES
+            },
+        }
+        let buf_view: [u8] = st.s2c_buf.view_of_mut()
+        let .Some((_sender, plen)) = marrow.Net.recv(ch, mut buf_view[0u64..want]) else {
             break
         }
         processed += 1u32
-        if plen.to_u64() > MAX_S2C_BYTES { continue }
-        let .Some(pkt) = decode_s2c(sl[0u64].s2c_buf.view_of()[0u64..plen.to_u64()]) else { continue }
-        apply_s2c_packet(mut sl[0u64], move pkt)
+        let pu: u64 = plen.to_u64()
+        if pu > MAX_S2C_BYTES || pu > want { continue }
+        let .Some(pkt) = decode_s2c(st.s2c_buf.view_of()[0u64..pu]) else { continue }
+        apply_s2c_packet(mut st, move pkt)
     }
 }
 
@@ -1922,8 +1958,9 @@ priv fn apply_s2c_packet(mut st: LiveState, move pkt: S2cPacket) needs { marrow.
             st.client_render_dirty = true
         },
         .InvalidateCache { entity_id } => {
-            st.catalog.tagged_used_slots.clear()
-            if entity_id != 0u32 && st.client_clear_eids.len() < 256u64 {
+            if entity_id == 0u32 {
+                st.catalog.tagged_used_slots.clear()
+            } else if st.client_clear_eids.len() < 256u64 {
                 st.client_clear_eids.push(entity_id)
             }
             st.client_render_dirty = true
@@ -1958,6 +1995,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.Input
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
 
+    drain_s2c_packets(mut sl[0u64], false)
     if sl[0u64].toast.ticks_left > 0u32 {
         sl[0u64].toast.ticks_left -= 1u32
     }
@@ -2137,6 +2175,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.Input, mar
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    drain_s2c_packets(mut sl[0u64], false)
 
     let (mx, my) = marrow.Input.mouse_pos()
     let mbtns: u32 = marrow.Input.mouse_buttons()

@@ -2,6 +2,29 @@
 
 All notable changes to the unofficial Marrow port of Accessories are documented here.
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- **Clean Mod Menu Upstream Link**: The upstream repository link in Mod Menu now displays as `Upstream` instead of the raw `accessories.upstream` key. ([#3](https://github.com/MarrowMC/accessories/pull/3))
+- **Reliable `accessories:s2c` Packet Draining**: Join and sync packets on `accessories:s2c` now drain reliably without `NET_UNREAD_DROPPED` warnings in large multi-mod packs, and untracking mobs with no accessories no longer sends redundant invalidation packets. ([#3](https://github.com/MarrowMC/accessories/pull/3))
+
+### Core & Runtime
+
+#### Bug fixes
+
+- Switched `on_net_s2c` and `on_net_c2s` from `state_try_claim` to `claim_state` so early packets arriving before state initialization are drained instead of left unread, and raised per-call drain caps to 1024 (S2C) and 512 (C2S). ([#3](https://github.com/MarrowMC/accessories/pull/3))
+- Added zero-allocation `Net.peek`-guarded packet sweeps in `on_client_tick`, `on_hud_2d`, and `on_server_tick` (sizing S2C reads to the peeked payload length) so packets left behind by an edge-triggered `HOOK_NET_S2C` notification, a busy lease, or an unset local player ID during join are drained promptly instead of timing out with `NET_UNREAD_DROPPED`. ([#3](https://github.com/MarrowMC/accessories/pull/3))
+- Restricted `on_entity_track` stop notifications to entities that actually own an `EntityHolder`, and kept `InvalidateCache` from clearing cached used-slot tags on single-entity untrack (`entity_id != 0`). ([#3](https://github.com/MarrowMC/accessories/pull/3))
+- Updated `marrow.blood` to `version: "0.0.2"` and `sdk: "^0.3.8"` with no changes to the `accessories.api.v1` IPC contract. ([#3](https://github.com/MarrowMC/accessories/pull/3))
+
+### Site & Docs
+
+#### Bug fixes
+
+- Changed the `links` entry key in `marrow.blood` from `accessories.upstream` to `Upstream` so Mod Menu renders a readable label. ([#3](https://github.com/MarrowMC/accessories/pull/3))
+
+
 ## 2026-12-25 v0.0.1
 
 ### Highlights

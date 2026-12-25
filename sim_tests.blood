@@ -476,3 +476,62 @@ test "simhost_service_ipc_stacked_reload_and_wearables" {
     }
     marrow.sim_close(move sim)
 }
+
+test "simhost_s2c_drain_missing_state_burst_and_tick_sweep" {
+    let sim = marrow.sim_new()
+    let _eid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    provide { marrow.SimHost(sim) } {
+        // 1. `on_net_s2c` before `on_init` (state `.Missing`) initializes state and drains all 4 join-style packets.
+        let co: ContentOptions = content_options_default()
+        co.allow_glider_equip = true
+        let p_ov: Vec<u8> = encode_s2c(.SyncOverrides { content: move co })
+        let u: Uuid128 = Uuid128 { hi: 11u64, lo: 22u64 }
+        let h1: EntityHolder = entity_holder_new(u, prim.id_hash_full("minecraft:player"))
+        let h2: EntityHolder = entity_holder_new(u, prim.id_hash_full("minecraft:player"))
+        let p_h1: Vec<u8> = encode_s2c(.SyncHolder { entity_id: 1u32, is_self: true, holder: move h1 })
+        let p_h2: Vec<u8> = encode_s2c(.SyncHolder { entity_id: 1u32, is_self: false, holder: move h2 })
+        let p_op: Vec<u8> = encode_s2c(.SyncOptions { options: player_options_default() })
+        marrow.sim_push_packet(sim, chan_s2c(), 0u32, p_ov.view_of())
+        marrow.sim_push_packet(sim, chan_s2c(), 0u32, p_h1.view_of())
+        marrow.sim_push_packet(sim, chan_s2c(), 0u32, p_h2.view_of())
+        marrow.sim_push_packet(sim, chan_s2c(), 0u32, p_op.view_of())
+        on_net_s2c()
+        let empty: [u8; 0] = []
+        assert marrow.Net.peek(chan_s2c(), mut empty).is_none()
+
+        // 2. Burst of 200 packets (> old 128 cap) drains completely in a single `on_net_s2c` call.
+        let p_inv: Vec<u8> = encode_s2c(.InvalidateCache { entity_id: 99u32 })
+        for _i in 0u32..200u32 {
+            marrow.sim_push_packet(sim, chan_s2c(), 0u32, p_inv.view_of())
+        }
+        on_net_s2c()
+        assert marrow.Net.peek(chan_s2c(), mut empty).is_none()
+
+        // 3. Packets left queued without a fresh `HOOK_NET_S2C` edge are swept on `on_client_tick`.
+        let co2: ContentOptions = content_options_default()
+        co2.allow_totem_equip = true
+        let p_ov2: Vec<u8> = encode_s2c(.SyncOverrides { content: move co2 })
+        marrow.sim_push_packet(sim, chan_s2c(), 0u32, p_ov2.view_of())
+        on_client_tick()
+        assert marrow.Net.peek(chan_s2c(), mut empty).is_none()
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].client_synced
+            assert sl[0u64].effective_content.allow_totem_equip
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+
+        // 4. `on_entity_track` stop for an entity without a holder emits zero S2C packets.
+        on_entity_track(marrow.EntityTrackEvent {
+            started: false, watcher_player_id: 1u32, entity: live_entity_id(42u32), dim: 0i32,
+            entity_type_hash: prim.id_hash_full("minecraft:cow"), uuid_hi: 999u64, uuid_lo: 888u64,
+            pos: marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, is_living: true, is_player: false,
+        })
+        assert marrow.Net.peek(chan_s2c(), mut empty).is_none()
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}

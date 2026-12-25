@@ -1762,13 +1762,13 @@ pub fn on_entity_track(ev: marrow.EntityTrackEvent) needs { marrow.Core, marrow.
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     let eid_u32: u32 = (ev.entity.bits & 0xFFFF_FFFFu64).to_u32()
+    let u: Uuid128 = Uuid128 { hi: ev.uuid_hi, lo: ev.uuid_lo }
     if !ev.started {
-        if eid_u32 != ev.watcher_player_id {
+        if eid_u32 != ev.watcher_player_id && holder_store_find(sl[0u64].server_holders, u).is_some() {
             send_s2c(ev.watcher_player_id, .InvalidateCache { entity_id: eid_u32 })
         }
         return
     }
-    let u: Uuid128 = Uuid128 { hi: ev.uuid_hi, lo: ev.uuid_lo }
     if !ev.is_player {
         remember_live_entity(mut sl[0u64], u, ev.entity.bits)
     }
