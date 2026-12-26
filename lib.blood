@@ -464,6 +464,8 @@ priv fn flush_dirty_saves(mut st: LiveState, tick: u64) needs { marrow.Core, mar
             } else {
                 marrow.Core.log(.Warn, "[Accessories] save_blob rejected holder (${u.hi}:${u.lo}).")
             }
+        } else {
+            marrow.Core.log(.Warn, "[Accessories] encode_holder_envelope rejected oversized holder (${u.hi}:${u.lo}).")
         }
     }
     if (st.index_dirty || saved_any) && !st.index_load_failed {
@@ -864,6 +866,9 @@ pub fn send_session_sync(sess: MenuSession, open: bool) needs { marrow.Net } {
         target_name: sess.target_name.clone()
     })
 }
+
+/// Shown when an item carries more component data than the holder save can keep.
+pub const ITEM_TOO_LARGE_MSG: str = "This item holds too much data to be worn."
 
 /// Sends native per-player system chat feedback (or console output when `player_id == 0`).
 pub fn send_feedback(player_id: u32, is_error: bool, msg: str) needs { marrow.Core, marrow.WorldWrite, marrow.Net } {
@@ -1296,6 +1301,11 @@ priv fn st_on_item_action(
     let prev_holder: EntityHolder = entity_holder_clone(st.server_holders.holders[hi])
     let out: ClickOutcome = st_quick_equip(mut st, hi, mut after.view_of_mut(), hand_slot, is_sneak, is_spec, ctx, ec)
     if !out.changed { return }
+    if out.holder_changed && !holder_change_fits_save(mut st.mcp1, prev_holder, st.server_holders.holders[hi]) {
+        st.server_holders.holders[hi] = move prev_holder
+        send_feedback(pid, true, ITEM_TOO_LARGE_MSG)
+        return
+    }
     if !commit_player_inv(pid, before.view_of(), after.view_of()) {
         st.server_holders.holders[hi] = move prev_holder
         return
@@ -1501,6 +1511,15 @@ priv fn handle_c2s_packet(
                 kind,
             )
             if !out.changed { return }
+            if out.holder_changed && !holder_change_fits_save(mut st.mcp1, prev_holder, st.server_holders.holders[hi]) {
+                st.server_holders.holders[hi] = move prev_holder
+                st.sessions[si].carried = prev_car
+                st.sessions[si].craft = prev_craft
+                st.sessions[si].target_equip = prev_teq
+                send_feedback(pid, true, ITEM_TOO_LARGE_MSG)
+                send_session_sync(st.sessions[si], true)
+                return
+            }
             if out.entity_equip_changed && !commit_entity_equip(mut st.mcp1, st.sessions[si].target_entity_bits, prev_teq, st.sessions[si].target_equip) {
                 st.server_holders.holders[hi] = move prev_holder
                 st.sessions[si].carried = prev_car

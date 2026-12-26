@@ -855,3 +855,262 @@ test "simhost_broken_armor_stand_drop_failure_retries_and_closes_viewer" {
     }
     marrow.sim_close(move sim)
 }
+
+/// Registers `meta_id` with `n` bytes of canonical `MCP1` payload in `SimHost`.
+priv fn sim_register_meta_blob(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, meta_id: u32, n: u64) {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let data: Vec<u8> = Vec.filled<u8>(n, (meta_id & 0xFFu32).to_u8())
+    component.ComponentPatch.set_key(mut p, "accessories:test_blob", data.view_of())
+    let raw: Vec<u8> = component.encode_patch(p)
+    marrow.sim_set_component_bytes(sim, meta_id, 0u64, raw.view_of())
+}
+
+priv fn sim_put_meta_slot(mut h: EntityHolder, ci: u64, si: u64, meta_id: u32, count: u32) {
+    let s: AccessoryStack = stack_of(prim.id_hash_full("minecraft:red_banner"), count, 16u16)
+    s.meta_id = meta_id
+    h.containers[ci].items[si] = s
+}
+
+test "holder_change_fits_save_guards_limits_and_swaps" {
+    let sim = marrow.sim_new()
+    sim_register_meta_blob(sim, 11u32, 20_000u64)
+    sim_register_meta_blob(sim, 12u32, 30_000u64)
+    sim_register_meta_blob(sim, 13u32, 40_000u64)
+    sim_register_meta_blob(sim, 14u32, 40_000u64)
+    sim_register_meta_blob(sim, 15u32, 30_000u64)
+    // Non-canonical raw bytes must not count as savable.
+    marrow.sim_set_component_bytes(sim, 16u32, 0u64, [9u8, 8u8, 7u8, 6u8])
+
+    let reg: SlotRegistry = build_default_registry([], 1u64)
+    let bound: Vec<u64> = []
+    for i in 0u64..reg.slots.len() { bound.push(i) }
+    let evicted: Vec<AccessoryStack> = []
+    let cache: Mcp1Cache = mcp1_cache_new()
+    provide { marrow.SimHost(sim) } {
+        let none: EntityHolder = entity_holder_new(Uuid128 { hi: 1u64, lo: 2u64 }, prim.id_hash_full("minecraft:player"))
+        let _ = holder_sync_to_slots(mut none, reg, bound.view_of(), mut evicted)
+
+        // Single 20 KB item fits; 20 KB + 30 KB exceeds MAX_SAVED_MCP1_BYTES (48,000).
+        let one: EntityHolder = entity_holder_clone(none)
+        sim_put_meta_slot(mut one, 0u64, 0u64, 11u32, 1u32)
+        assert holder_change_fits_save(mut cache, none, one)
+        let two: EntityHolder = entity_holder_clone(one)
+        sim_put_meta_slot(mut two, 1u64, 0u64, 12u32, 1u32)
+        assert !holder_change_fits_save(mut cache, one, two)
+        // Inserting the 30 KB item earlier (pushing the 20 KB item out) is also refused.
+        let two_rev: EntityHolder = entity_holder_clone(none)
+        sim_put_meta_slot(mut two_rev, 0u64, 0u64, 12u32, 1u32)
+        sim_put_meta_slot(mut two_rev, 1u64, 0u64, 11u32, 1u32)
+        assert !holder_change_fits_save(mut cache, one, two_rev)
+        // Unequipping or rearranging already-worn items remains allowed.
+        assert holder_change_fits_save(mut cache, two, one)
+        assert holder_change_fits_save(mut cache, two, two_rev)
+        // Replacing the unsaved 30 KB item with a new 30 KB item that evicts saved 11 is refused.
+        let evict_saved: EntityHolder = entity_holder_clone(none)
+        sim_put_meta_slot(mut evict_saved, 0u64, 0u64, 15u32, 1u32)
+        sim_put_meta_slot(mut evict_saved, 1u64, 0u64, 11u32, 1u32)
+        assert !holder_change_fits_save(mut cache, two, evict_saved)
+
+        // Single 40 KB item exceeds MAX_CACHED_MCP1_BYTES (32 KiB).
+        let big: EntityHolder = entity_holder_clone(none)
+        sim_put_meta_slot(mut big, 0u64, 0u64, 13u32, 1u32)
+        assert !holder_change_fits_save(mut cache, none, big)
+        assert holder_unsaved_stacks(mut cache, big) == 1u32
+        // Already wearing 13: plain item, fitting 20 KB item, and moving 13 are allowed.
+        let big_plain: EntityHolder = entity_holder_clone(big)
+        sim_put_meta_slot(mut big_plain, 1u64, 0u64, 0u32, 1u32)
+        assert holder_change_fits_save(mut cache, big, big_plain)
+        let big_fit: EntityHolder = entity_holder_clone(big)
+        sim_put_meta_slot(mut big_fit, 1u64, 0u64, 11u32, 1u32)
+        assert holder_change_fits_save(mut cache, big, big_fit)
+        let big_moved: EntityHolder = entity_holder_clone(none)
+        sim_put_meta_slot(mut big_moved, 1u64, 0u64, 13u32, 1u32)
+        assert holder_change_fits_save(mut cache, big, big_moved)
+        // Swapping 13 for a new oversized 14 or stacking a second copy of 13 is refused.
+        let big_swap: EntityHolder = entity_holder_clone(none)
+        sim_put_meta_slot(mut big_swap, 0u64, 0u64, 14u32, 1u32)
+        assert !holder_change_fits_save(mut cache, big, big_swap)
+        let big_two: EntityHolder = entity_holder_clone(none)
+        sim_put_meta_slot(mut big_two, 0u64, 0u64, 13u32, 2u32)
+        assert !holder_change_fits_save(mut cache, big, big_two)
+
+        // Non-canonical MCP1 bytes are refused.
+        let bad: EntityHolder = entity_holder_clone(none)
+        sim_put_meta_slot(mut bad, 0u64, 0u64, 16u32, 1u32)
+        assert !holder_change_fits_save(mut cache, none, bad)
+
+        // MAX_SAVED_MCP1_ENTRIES (256) matches save_codec's embedded table cap.
+        let many: EntityHolder = entity_holder_clone(none)
+        for ci in 0u64..5u64 {
+            let _ = container_add_modifier(mut many.containers[ci], "accessories:test_grow", 63.0f64, .AddValue, false, mut evicted)
+        }
+        let placed: u32 = 0u32
+        for ci in 0u64..5u64 {
+            for si in 0u64..many.containers[ci].items.len() {
+                if placed >= 256u32 { break }
+                let mid: u32 = 1000u32 + placed
+                sim_register_meta_blob(sim, mid, 4u64)
+                sim_put_meta_slot(mut many, ci, si, mid, 1u32)
+                placed += 1u32
+            }
+        }
+        assert placed == 256u32
+        assert mcp1_collect_for_holder(mut cache, many).len() == MAX_SAVED_MCP1_ENTRIES
+        assert holder_change_fits_save(mut cache, none, many)
+        let many_plus: EntityHolder = entity_holder_clone(many)
+        sim_register_meta_blob(sim, 2000u32, 4u64)
+        sim_put_meta_slot(mut many_plus, 4u64, 60u64, 2000u32, 1u32)
+        assert mcp1_collect_for_holder(mut cache, many_plus).len() == MAX_SAVED_MCP1_ENTRIES
+        assert !holder_change_fits_save(mut cache, many, many_plus)
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_oversized_item_conserved_across_equip_paths" {
+    let sim = marrow.sim_new()
+    let _peid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let vit: marrow.PlayerVitals = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.max_health = 20.0f32
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+    let h_banner: u64 = prim.id_hash_full("minecraft:red_banner")
+    let h_hat: u64 = prim.id_hash_full("hat")
+    let h_back: u64 = prim.id_hash_full("back")
+    let h_belt: u64 = prim.id_hash_full("belt")
+    let h_ring: u64 = prim.id_hash_full("ring")
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full("minecraft:item"), ["minecraft:air", "minecraft:red_banner"])
+    marrow.sim_add_tag(sim, prim.id_hash_full("minecraft:banners"), resource.key_from_bits(h_banner))
+    sim_register_meta_blob(sim, 11u32, 20_000u64)
+    sim_register_meta_blob(sim, 12u32, 30_000u64)
+    sim_register_meta_blob(sim, 13u32, 40_000u64)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        let big: AccessoryStack = stack_of(h_banner, 1u32, 16u16)
+        big.meta_id = 13u32
+        let plain: AccessoryStack = stack_of(h_banner, 1u32, 16u16)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_handle(big))
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack_to_handle(plain))
+
+        // 1. Quick-equip from hand (on_item_action) refuses oversized banner without voiding it.
+        let iev: marrow.EventContext = marrow.event_context_empty()
+        iev.player_id = 1u32
+        iev.hook_id = 35u16
+        iev.face = 255u8
+        iev.hand = 0u8
+        marrow.sim_set_event_context(sim, iev)
+        marrow.sim_set_event_cancelled(sim, false)
+        on_item_action()
+        assert !marrow.sim_event_cancelled(sim)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == 13u64
+
+        // 2. Screen QuickMove refuses oversized slot 0, equips plain slot 1 into hat.
+        let open_pkt: Vec<u8> = encode_c2s(.ScreenOpen { target_entity_bits: 0u64, target_look_entity: false })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, open_pkt.view_of())
+        on_net_c2s()
+        let qm0: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .PlayerInv { slot: 0u16 }, kind: .QuickMove })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, qm0.view_of())
+        on_net_c2s()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == 13u64
+        let qm1: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .PlayerInv { slot: 1u16 }, kind: .QuickMove })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, qm1.view_of())
+        on_net_c2s()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 1u16))
+
+        // 3. HotbarSwap of oversized slot 0 into occupied hat is refused; both stay intact.
+        let hs: Vec<u8> = encode_c2s(.SlotClick {
+            screen_rev: 1u32,
+            target: .Accessory { slot_hash: h_hat, index: 0u32, cosmetic: false },
+            kind: .HotbarSwap { bar_slot: 0u8 },
+        })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, hs.view_of())
+        on_net_c2s()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == 13u64
+
+        // 4. Cursor pickup + left-click swap into hat is refused; oversized stays on cursor, plain stays in hat.
+        let pick: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .PlayerInv { slot: 0u16 }, kind: .Left })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, pick.view_of())
+        on_net_c2s()
+        let swap: Vec<u8> = encode_c2s(.SlotClick {
+            screen_rev: 1u32,
+            target: .Accessory { slot_hash: h_hat, index: 0u32, cosmetic: false },
+            kind: .Left,
+        })
+        marrow.sim_push_packet(sim, chan_c2s(), 1u32, swap.view_of())
+        on_net_c2s()
+        let puuid: Uuid128 = uuid_zero()
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].sessions[0u64].carried.meta_id == 13u32
+            assert sl[0u64].sessions[0u64].carried.count == 1u32
+            puuid = player_uuid_of(mut sl[0u64], 1u32)
+            let hi: u64 = holder_store_find(sl[0u64].server_holders, puuid) ?? 0u64
+            let ci: u64 = holder_find_container(sl[0u64].server_holders.holders[hi], h_hat) ?? 0u64
+            assert sl[0u64].server_holders.holders[hi].containers[ci].items[0u64].item_hash == h_banner
+            assert sl[0u64].server_holders.holders[hi].containers[ci].items[0u64].meta_id == 0u32
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+
+        // 5. Dispenser refuses oversized banner without cancelling vanilla dispense.
+        let su: Uuid128 = Uuid128 { hi: 9u64, lo: 9u64 }
+        let seid: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:armor_stand", 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 1.5f64 }, 0.25f32, 1.975f32, 20.0f32)
+        marrow.sim_set_entity_uuid(sim, seid, .Some((su.hi, su.lo)))
+        marrow.sim_set_event_cancelled(sim, false)
+        on_dispense(marrow.DispenseEvent {
+            dim: 0i32, x: 0i32, y: 64i32, z: 0i32, facing: 3u8, slot: 0u8,
+            item_hash: h_banner, meta_id: 13u32, count: 1u32, is_dropper: false,
+        })
+        assert !marrow.sim_event_cancelled(sim)
+        assert !sim_stand_has(su, h_banner)
+
+        // 6. IPC SetSlot returns DENIED for oversized stack, preserves NOT_FOUND for invalid index.
+        let svc_h: u64 = marrow.service_hash(API_SERVICE_ID)
+        let (op_bad, req_bad) = encode_api_request(.SetSlot { uuid: puuid, slot_hash: h_hat, index: 0u32, cosmetic: false, stack: big })
+        let r_bad: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_WORLD_WRITE, svc_h, op_bad, req_bad.view_of())
+        assert decode_api_response(r_bad.view_of()) is .Some(.Error { status: 3u8 })
+        let (op_nf, req_nf) = encode_api_request(.SetSlot { uuid: puuid, slot_hash: h_hat, index: 99u32, cosmetic: false, stack: big })
+        let r_nf: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_WORLD_WRITE, svc_h, op_nf, req_nf.view_of())
+        assert decode_api_response(r_nf.view_of()) is .Some(.Error { status: 2u8 })
+
+        // 7. IPC RestoreSlots places fitting entries and returns save-budget overflow without voiding.
+        let s30: AccessoryStack = stack_of(h_banner, 1u32, 16u16)
+        s30.meta_id = 12u32
+        let (op_30, req_30) = encode_api_request(.SetSlot { uuid: puuid, slot_hash: h_hat, index: 0u32, cosmetic: false, stack: s30 })
+        let r_30: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_WORLD_WRITE, svc_h, op_30, req_30.view_of())
+        assert decode_api_response(r_30.view_of()) is .Some(.Slot { entry: _ })
+        let s20: AccessoryStack = stack_of(h_banner, 1u32, 16u16)
+        s20.meta_id = 11u32
+        let to_restore: Vec<ApiSlotEntry> = [
+            ApiSlotEntry { slot_hash: h_ring, index: 0u32, cosmetic: false, visible: true, stack: plain },
+            ApiSlotEntry { slot_hash: h_back, index: 0u32, cosmetic: false, visible: true, stack: s20 },
+            ApiSlotEntry { slot_hash: h_belt, index: 0u32, cosmetic: false, visible: true, stack: big },
+        ]
+        let (op_rs, req_rs) = encode_api_request(.RestoreSlots { uuid: puuid, entries: move to_restore })
+        let r_rs: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_WORLD_WRITE, svc_h, op_rs, req_rs.view_of())
+        let .Some(.Entries { entries: ov }) = decode_api_response(r_rs.view_of()) else {
+            assert false
+            return
+        }
+        assert ov.len() == 2u64
+        assert ov[0u64].stack.meta_id == 11u32
+        assert ov[1u64].stack.meta_id == 13u32
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            let hi: u64 = holder_store_find(sl[0u64].server_holders, puuid) ?? 0u64
+            let rci: u64 = holder_find_container(sl[0u64].server_holders.holders[hi], h_ring) ?? 0u64
+            let bci: u64 = holder_find_container(sl[0u64].server_holders.holders[hi], h_back) ?? 0u64
+            assert sl[0u64].server_holders.holders[hi].containers[rci].items[0u64].item_hash == h_banner
+            assert stack_is_empty(sl[0u64].server_holders.holders[hi].containers[bci].items[0u64])
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}

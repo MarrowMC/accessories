@@ -379,7 +379,7 @@ pub fn encode_holder_payload(
     }
 
     // Embedded canonical MCP1 patch table for lossless component persistence.
-    let mn: u64 = if mcp1_entries.len() > 256u64 { 256u64 } else { mcp1_entries.len() }
+    let mn: u64 = if mcp1_entries.len() > MAX_SAVED_MCP1_ENTRIES { MAX_SAVED_MCP1_ENTRIES } else { mcp1_entries.len() }
     b.push_u16_le(mn.to_u16())
     for i in 0u64..mn {
         b.push_u32_le(mcp1_entries[i].meta_id)
@@ -477,13 +477,13 @@ pub fn decode_holder_payload(
 
     let .Some(mcp_n_u16) = br_u16(raw, mut pos) else { return .None }
     let mcp_n: u64 = mcp_n_u16.to_u64()
-    if mcp_n > 256u64 { return .None }
+    if mcp_n > MAX_SAVED_MCP1_ENTRIES { return .None }
     let mcp1: Vec<SavedMcp1Entry> = Vec.with_capacity<SavedMcp1Entry>(mcp_n)
     for _i in 0u64..mcp_n {
         let .Some(mid) = br_u32(raw, mut pos) else { return .None }
         let .Some(blen_u32) = br_u32(raw, mut pos) else { return .None }
         let blen: u64 = blen_u32.to_u64()
-        if mid == 0u32 || mid == META_ID_INVALID || blen > 32_768u64 || pos + blen > raw.len() {
+        if mid == 0u32 || mid == META_ID_INVALID || blen > MAX_CACHED_MCP1_BYTES || pos + blen > raw.len() {
             return .None
         }
         let bytes: Vec<u8> = Vec.with_capacity<u8>(blen)

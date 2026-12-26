@@ -727,10 +727,16 @@ pub fn tick_glider_wear(
             }
             let nd: u32 = it.damage + 1u32
             if mcp1_set_damage(mut st.mcp1, it.meta_id, nd) is .Some(nm) {
+                let prev_h: EntityHolder = entity_holder_clone(st.server_holders.holders[hi])
                 let upd: AccessoryStack = it
                 upd.damage = nd
                 upd.meta_id = nm
                 st.server_holders.holders[hi].containers[ci].items[si] = upd
+                if !holder_change_fits_save(mut st.mcp1, prev_h, st.server_holders.holders[hi]) {
+                    // Keep the previous savable meta_id so adding damage never drops the glider on reload.
+                    upd.meta_id = it.meta_id
+                    st.server_holders.holders[hi].containers[ci].items[si] = upd
+                }
                 st.server_holders.holders[hi].rev += 1u64
                 st.server_holders.holders[hi].dirty = true
                 if nd + 1u32 >= it.max_damage {
@@ -1068,17 +1074,23 @@ priv fn write_entity_acc_slot(
     si: u64,
     is_cos: bool,
     new_st: AccessoryStack,
-) needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+) -> bool needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let prev_h: EntityHolder = entity_holder_clone(st.server_holders.holders[hi])
     if is_cos {
         st.server_holders.holders[hi].containers[ci].cosmetics[si] = new_st
     } else {
         st.server_holders.holders[hi].containers[ci].items[si] = new_st
+    }
+    if !holder_change_fits_save(mut st.mcp1, prev_h, st.server_holders.holders[hi]) {
+        st.server_holders.holders[hi] = move prev_h
+        return false
     }
     st.server_holders.holders[hi].rev += 1u64
     st.server_holders.holders[hi].dirty = true
     let dim: i32 = marrow.WorldRead.player_dim(tpid)
     let pos: marrow.Vec3d = marrow.WorldRead.player_pos(tpid)
     commit_holder_change(mut st, hi, tpid, tpid, true, true, dim, pos, true)
+    true
 }
 
 priv fn read_block_slot(
@@ -1235,7 +1247,10 @@ pub fn exec_extra_command(
             }
             match build_cmd_stack(mut st, item_id, comp_snbt, count) {
                 .Ok(ns) => {
-                    write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ns)
+                    if !write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ns) {
+                        send_feedback(sender_id, true, ITEM_TOO_LARGE_MSG)
+                        return
+                    }
                     send_feedback(sender_id, false, "Set $path to ${count}x $item_id.")
                 },
                 .Err(e) => send_feedback(sender_id, true, e),
@@ -1254,7 +1269,10 @@ pub fn exec_extra_command(
             }
             match maybe_modify_stack(mut st, copied, modifier) {
                 .Ok(ms) => {
-                    write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ms)
+                    if !write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ms) {
+                        send_feedback(sender_id, true, ITEM_TOO_LARGE_MSG)
+                        return
+                    }
                     send_feedback(sender_id, false, "Copied $src_path to $path.")
                 },
                 .Err(e) => send_feedback(sender_id, true, e),
@@ -1274,7 +1292,10 @@ pub fn exec_extra_command(
             }
             match maybe_modify_stack(mut st, copied, modifier) {
                 .Ok(ms) => {
-                    write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ms)
+                    if !write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ms) {
+                        send_feedback(sender_id, true, ITEM_TOO_LARGE_MSG)
+                        return
+                    }
                     send_feedback(sender_id, false, "Copied block ($sx, $sy, $sz) slot $src_slot to $path.")
                 },
                 .Err(e) => send_feedback(sender_id, true, e),
@@ -1341,7 +1362,10 @@ pub fn exec_extra_command(
             }
             match maybe_modify_stack(mut st, cur, modifier) {
                 .Ok(ms) => {
-                    write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ms)
+                    if !write_entity_acc_slot(mut st, tpid, hi, ci, si, is_cos, ms) {
+                        send_feedback(sender_id, true, ITEM_TOO_LARGE_MSG)
+                        return
+                    }
                     send_feedback(sender_id, false, "Modified slot $path.")
                 },
                 .Err(e) => send_feedback(sender_id, true, e),
@@ -1603,6 +1627,77 @@ pub fn on_service_call(
     st_handle_service_call(mut sl[0u64], caller_slot, caller_caps, op, req)
 }
 
+/// Finds the holder whose UUID begins the payload of a per-entity API request.
+priv fn api_req_holder(st: LiveState, req: [u8]) -> Option<u64> {
+    let p: u64 = 1u64
+    let .Some(uhi) = br_u64(req, mut p) else { return .None }
+    let .Some(ulo) = br_u64(req, mut p) else { return .None }
+    holder_store_find(st.server_holders, Uuid128 { hi: uhi, lo: ulo })
+}
+
+/// Handles `API_OP_RESTORE_SLOTS` on the live server, returning any occupied, missing-slot, or
+/// save-budget-exceeding entries in `overflow` without overwriting or voiding them.
+priv fn st_handle_restore_slots_checked(
+    mut st: LiveState,
+    req: [u8],
+) -> Vec<u8> needs { marrow.WorldRead } {
+    if req.len() < 1u64 || req.len() > 32_768u64 { return encode_err(API_STATUS_BAD_REQ) }
+    let pos: u64 = 0u64
+    let .Some(ver) = br_u8(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+    if ver != API_VERSION { return encode_err(API_STATUS_BAD_REQ) }
+    let .Some(uhi) = br_u64(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+    let .Some(ulo) = br_u64(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+    let .Some(hi) = holder_store_find(st.server_holders, Uuid128 { hi: uhi, lo: ulo }) else {
+        return encode_err(API_STATUS_NOT_FOUND)
+    }
+    let .Some(nu) = br_u16(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+    let n: u64 = nu.to_u64()
+    if n > 256u64 { return encode_err(API_STATUS_BAD_REQ) }
+    let incoming: Vec<ApiSlotEntry> = Vec.with_capacity<ApiSlotEntry>(n)
+    for _i in 0u64..n {
+        let .Some(e) = read_entry(req, mut pos) else { return encode_err(API_STATUS_BAD_REQ) }
+        incoming.push(e)
+    }
+    if pos != req.len() { return encode_err(API_STATUS_BAD_REQ) }
+    let overflow: Vec<ApiSlotEntry> = []
+    let mutated: bool = false
+    for i in 0u64..incoming.len() {
+        let e: ApiSlotEntry = incoming[i]
+        if stack_is_empty(e.stack) { continue }
+        let placed: bool = false
+        if holder_find_container(st.server_holders.holders[hi], e.slot_hash) is .Some(ci) {
+            let si: u64 = e.index.to_u64()
+            if si < st.server_holders.holders[hi].containers[ci].items.len() {
+                let slot_empty: bool = if e.cosmetic {
+                    stack_is_empty(st.server_holders.holders[hi].containers[ci].cosmetics[si])
+                } else {
+                    stack_is_empty(st.server_holders.holders[hi].containers[ci].items[si])
+                }
+                if slot_empty {
+                    let prev_h: EntityHolder = entity_holder_clone(st.server_holders.holders[hi])
+                    if e.cosmetic {
+                        st.server_holders.holders[hi].containers[ci].cosmetics[si] = e.stack
+                    } else {
+                        st.server_holders.holders[hi].containers[ci].items[si] = e.stack
+                    }
+                    if holder_change_fits_save(mut st.mcp1, prev_h, st.server_holders.holders[hi]) {
+                        placed = true
+                        mutated = true
+                    } else {
+                        st.server_holders.holders[hi] = move prev_h
+                    }
+                }
+            }
+        }
+        if !placed { overflow.push(e) }
+    }
+    if mutated {
+        st.server_holders.holders[hi].rev += 1u64
+        st.server_holders.holders[hi].dirty = true
+    }
+    encode_entries(overflow.view_of())
+}
+
 priv fn st_handle_service_call(
     mut st: LiveState,
     caller_slot: u32,
@@ -1627,10 +1722,32 @@ priv fn st_handle_service_call(
         )
     }
 
-    let resp: Vec<u8> = handle_api_call(
-        mut st.server_holders, st.registry, mut st.validators, mut st.comps,
-        keep_acc, caller_slot, allow_write, op, req,
-    )
+    let set_prev: Option<EntityHolder> = if op == API_OP_SET_SLOT && allow_write {
+        match api_req_holder(st, req) {
+            .Some(hi) => .Some(entity_holder_clone(st.server_holders.holders[hi])),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let resp: Vec<u8> = if op == API_OP_RESTORE_SLOTS && allow_write {
+        st_handle_restore_slots_checked(mut st, req)
+    } else {
+        handle_api_call(
+            mut st.server_holders, st.registry, mut st.validators, mut st.comps,
+            keep_acc, caller_slot, allow_write, op, req,
+        )
+    }
+    if move set_prev is .Some(prev_h) {
+        if resp.len() >= 2u64 && resp[1u64] == API_STATUS_OK {
+            if api_req_holder(st, req) is .Some(hi) {
+                if !holder_change_fits_save(mut st.mcp1, prev_h, st.server_holders.holders[hi]) {
+                    st.server_holders.holders[hi] = move prev_h
+                    return encode_err(API_STATUS_DENIED)
+                }
+            }
+        }
+    }
     if is_mutating && allow_write && resp.len() >= 2u64 && resp[1u64] == API_STATUS_OK {
         if op == API_OP_REGISTER_SPEC {
             st.client_render_dirty = true
@@ -2222,6 +2339,12 @@ priv fn st_on_entity_interact(
         st.registry, st.config.content, st.validators, st.comps, ctx, .MustNotCrouch,
     )
     if !out.changed { return }
+    if out.holder_changed && !holder_change_fits_save(mut st.mcp1, prev_h, st.server_holders.holders[hi]) {
+        st.server_holders.holders[hi] = move prev_h
+        marrow.Core.cancel_event()
+        send_feedback(pid, true, ITEM_TOO_LARGE_MSG)
+        return
+    }
     if !commit_player_inv(pid, before.view_of(), after.view_of()) {
         st.server_holders.holders[hi] = move prev_h
         return
@@ -2303,9 +2426,14 @@ priv fn st_on_dispense(
         if !evicted.is_empty() {
             spawn_drops(mut st.mcp1, ev.dim, einfo.pos, evicted.view_of())
         }
+        let prev_h: EntityHolder = entity_holder_clone(st.server_holders.holders[hi])
         if attempt_equip_from_dispenser(
             stack, mut st.server_holders.holders[hi], st.registry, st.config.content, st.validators, st.comps, ctx,
         ) is .Some(snd) {
+            if !holder_change_fits_save(mut st.mcp1, prev_h, st.server_holders.holders[hi]) {
+                st.server_holders.holders[hi] = move prev_h
+                continue
+            }
             let rem_c: u32 = ev.count - 1u32
             let _ = if rem_c == 0u32 {
                 marrow.WorldWrite.dispense_set_result(0u64, 0u32, 0u32)
@@ -2363,10 +2491,15 @@ priv fn st_on_xp_orb(
             let xp_cost: i32 = ((rep + 1u32) / 2u32).to_i32()
             let nd: u32 = it.damage - rep
             if mcp1_set_damage(mut st.mcp1, it.meta_id, nd) is .Some(nm) {
+                let prev_h: EntityHolder = entity_holder_clone(st.server_holders.holders[hi])
                 let upd: AccessoryStack = it
                 upd.damage = nd
                 upd.meta_id = nm
                 st.server_holders.holders[hi].containers[ci].items[si] = upd
+                if !holder_change_fits_save(mut st.mcp1, prev_h, st.server_holders.holders[hi]) {
+                    st.server_holders.holders[hi] = move prev_h
+                    continue
+                }
                 rem_xp -= xp_cost
                 repaired_any = true
             }

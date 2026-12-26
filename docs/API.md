@@ -43,14 +43,14 @@ Custom slot types, slot groups, entity bindings, and renderers are discovered an
 | `1` | `API_OP_IS_EQUIPPED` | No | Query whether `uuid` has `item_hash` equipped in any primary slot. |
 | `2` | `API_OP_GET_EQUIPPED` | No | Read all non-empty primary (and optionally cosmetic) stacks for `uuid`. |
 | `3` | `API_OP_GET_SLOT` | No | Read one `(slot_hash, index, cosmetic)` stack and visibility flag. |
-| `4` | `API_OP_SET_SLOT` | Yes | Write one `(slot_hash, index, cosmetic)` stack; returns previous stack. |
+| `4` | `API_OP_SET_SLOT` | Yes | Write one `(slot_hash, index, cosmetic)` stack; returns previous stack. Returns `DENIED` without modifying the slot when the save cannot hold the stack's component data. |
 | `5` | `API_OP_LIST_SLOT_TYPES` | No | List `(name_hash, amount, drop_rule)` for every registered `SlotType`. |
 | `6` | `API_OP_ADD_SLOT_MODIFIER` | Yes | Add or replace a slot-count modifier; returns evicted overflow entries. |
 | `7` | `API_OP_REMOVE_SLOT_MODIFIER` | Yes | Remove a slot-count modifier; returns evicted overflow entries. |
 | `8` | `API_OP_REGISTER_SPEC` | Yes | Register a declarative `AccessorySpec` (drop rule, max stack, equip flags, sound, Piglin/snow/freeze/gaze `TriState`, Fortune/Looting bonus, `hide_default_render`). |
 | `9` | `API_OP_GET_TRAITS` | No | Query aggregated `WearableTraits` for `uuid`. |
 | `10` | `API_OP_EXTRACT_DEATH_DROPS` | Yes | Extract death-droppable entries with original `(slot_hash, index, cosmetic)` coordinates (for grave mods such as `yigd`). Respects `DropRule`, `keep_inventory`, `accessories:keep_accessory_inventory`, and `PREVENT_EQUIPMENT_DROP`. |
-| `11` | `API_OP_RESTORE_SLOTS` | Yes | Restore entries into their original empty slots; returns any occupied or missing-slot overflow without overwriting or voiding. |
+| `11` | `API_OP_RESTORE_SLOTS` | Yes | Restore entries into their original empty slots; returns any occupied, missing-slot, or save-budget overflow without overwriting or voiding. |
 
 ## Event Topic (`accessories.events.v1`)
 
