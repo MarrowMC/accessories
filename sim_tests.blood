@@ -628,3 +628,230 @@ test "simhost_invalidate_cache_recomputes_used_slots" {
     }
     marrow.sim_close(move sim)
 }
+
+/// Ensures an armor stand holder exists and optionally places `stack` in `(slot_name, 0)`.
+priv fn sim_stand_put(u: Uuid128, slot_name: str, stack: AccessoryStack) needs { marrow.Core, marrow.Data } {
+    let h_stand: u64 = prim.id_hash_full("minecraft:armor_stand")
+    if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        let evicted: Vec<AccessoryStack> = []
+        if ensure_holder_synced(mut sl[0u64], u, h_stand, mut evicted) is .Some(hi) {
+            if !stack_is_empty(stack) {
+                if holder_find_container(sl[0u64].server_holders.holders[hi], prim.id_hash_full(slot_name)) is .Some(ci) {
+                    sl[0u64].server_holders.holders[hi].containers[ci].items[0u64] = stack
+                }
+            }
+        }
+        marrow.state_release<std.Box<LiveState>>(move lease)
+    }
+}
+
+priv fn sim_stand_has(u: Uuid128, item_hash: u64) -> bool needs { marrow.Core } {
+    let found: bool = false
+    if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        if holder_store_find(sl[0u64].server_holders, u) is .Some(hi) {
+            found = holder_is_equipped(sl[0u64].server_holders.holders[hi], item_hash)
+        }
+        marrow.state_release<std.Box<LiveState>>(move lease)
+    }
+    found
+}
+
+priv fn sim_stand_track_ev(started: bool, watcher: u32, eid: ai.EntityId, u: Uuid128, dim: i32, pos: marrow.Vec3d) -> marrow.EntityTrackEvent {
+    marrow.EntityTrackEvent {
+        started: started,
+        watcher_player_id: watcher,
+        entity: eid,
+        dim: dim,
+        entity_type_hash: prim.id_hash_full("minecraft:armor_stand"),
+        uuid_hi: u.hi,
+        uuid_lo: u.lo,
+        pos: pos,
+        is_living: true,
+        is_player: false,
+    }
+}
+
+test "simhost_broken_armor_stand_drops_accessories" {
+    let sim = marrow.sim_new()
+    let near: marrow.Vec3d = marrow.Vec3d { x: 8.0f64, y: 64.0f64, z: 8.0f64 }
+    let far: marrow.Vec3d = marrow.Vec3d { x: 200.0f64, y: 64.0f64, z: 8.0f64 }
+    let _peid = marrow.sim_add_player(sim, 900u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let h_banner: u64 = prim.id_hash_full("minecraft:red_banner")
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full("minecraft:item"), ["minecraft:air", "minecraft:red_banner"])
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 12i32, 0i32, true)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        // 1: broken nearby, 2: alive out of range, 3: gone with unloaded chunk, 4: broken far away in loaded chunk.
+        for n in 1u64..=4u64 {
+            let u: Uuid128 = Uuid128 { hi: 7u64, lo: n }
+            let pos: marrow.Vec3d = if n >= 3u64 { far } else { near }
+            let eid: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:armor_stand", 0i32, pos, 0.25f32, 1.975f32, 20.0f32)
+            sim_stand_put(u, "hat", stack_of(h_banner, 1u32, 16u16))
+            assert sim_stand_has(u, h_banner)
+            let before_drops: u64 = marrow.sim_dropped_items_ex(sim).len()
+            marrow.sim_set_chunk_loaded(sim, 0i32, 12i32, 0i32, n != 3u64)
+            if n != 2u64 { assert marrow.WorldWrite.entity_despawn(eid) }
+            on_entity_track(sim_stand_track_ev(false, 900u32, eid, u, 0i32, pos))
+            on_server_tick()
+            if n == 1u64 {
+                assert !sim_stand_has(u, h_banner)
+                assert marrow.sim_dropped_items_ex(sim).len() == before_drops + 1u64
+                // Must never double-drop on subsequent ticks.
+                on_server_tick()
+                assert marrow.sim_dropped_items_ex(sim).len() == before_drops + 1u64
+            } else {
+                assert sim_stand_has(u, h_banner)
+                assert marrow.sim_dropped_items_ex(sim).len() == before_drops
+                for _t in 0u32..120u32 { marrow.sim_advance_frame(sim) }
+                on_server_tick()
+                assert sim_stand_has(u, h_banner) == (n != 4u64)
+                assert marrow.sim_dropped_items_ex(sim).len() == before_drops + (if n == 4u64 { 1u64 } else { 0u64 })
+            }
+        }
+
+        // Empty stand holder is not queued into untracked_stands.
+        let u_empty: Uuid128 = Uuid128 { hi: 7u64, lo: 50u64 }
+        let e_empty: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:armor_stand", 0i32, near, 0.25f32, 1.975f32, 20.0f32)
+        sim_stand_put(u_empty, "hat", stack_empty())
+        assert marrow.WorldWrite.entity_despawn(e_empty)
+        on_entity_track(sim_stand_track_ev(false, 900u32, e_empty, u_empty, 0i32, near))
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].untracked_stands.is_empty()
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+
+        // Cross-dimension handle swap (new live handle tracked before old handle stops): keeps gear.
+        let u_port: Uuid128 = Uuid128 { hi: 7u64, lo: 60u64 }
+        let e_old: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:armor_stand", 0i32, near, 0.25f32, 1.975f32, 20.0f32)
+        let e_new: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:armor_stand", -1i32, near, 0.25f32, 1.975f32, 20.0f32)
+        sim_stand_put(u_port, "hat", stack_of(h_banner, 1u32, 16u16))
+        let port_before: u64 = marrow.sim_dropped_items_ex(sim).len()
+        on_entity_track(sim_stand_track_ev(true, 900u32, e_new, u_port, -1i32, near))
+        assert marrow.WorldWrite.entity_despawn(e_old)
+        on_entity_track(sim_stand_track_ev(false, 900u32, e_old, u_port, 0i32, near))
+        on_server_tick()
+        assert sim_stand_has(u_port, h_banner)
+        assert marrow.sim_dropped_items_ex(sim).len() == port_before
+
+        // Out-of-bounds position never traps on chunk-coord conversion and keeps gear.
+        let u_oob: Uuid128 = Uuid128 { hi: 7u64, lo: 70u64 }
+        let e_oob: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:armor_stand", 0i32, near, 0.25f32, 1.975f32, 20.0f32)
+        sim_stand_put(u_oob, "hat", stack_of(h_banner, 1u32, 16u16))
+        assert marrow.WorldWrite.entity_despawn(e_oob)
+        on_entity_track(sim_stand_track_ev(false, 900u32, e_oob, u_oob, 0i32, marrow.Vec3d { x: 1.0e30f64, y: 64.0f64, z: 0.0f64 }))
+        on_server_tick()
+        assert sim_stand_has(u_oob, h_banner)
+        assert marrow.sim_dropped_items_ex(sim).len() == port_before
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_broken_armor_stand_drop_failure_retries_and_closes_viewer" {
+    let sim = marrow.sim_new()
+    let near: marrow.Vec3d = marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 0.0f64 }
+    let _peid = marrow.sim_add_player(sim, 901u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let vit: marrow.PlayerVitals = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.max_health = 20.0f32
+    marrow.sim_set_player_vitals(sim, 901u32, .Some(vit))
+    let h_banner: u64 = prim.id_hash_full("minecraft:red_banner")
+    let h_gold: u64 = prim.id_hash_full("minecraft:gold_nugget")
+    let h_apple: u64 = prim.id_hash_full("minecraft:apple")
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full("minecraft:item"), ["minecraft:air", "minecraft:red_banner", "minecraft:gold_nugget", "minecraft:apple"])
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let tag_bytes: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    component.ComponentPatch.set_key(mut p, "accessories:test_keep", tag_bytes)
+    let raw: Vec<u8> = component.encode_patch(p)
+    marrow.sim_set_component_bytes(sim, 77u32, 0u64, raw.view_of())
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        let u: Uuid128 = Uuid128 { hi: 8u64, lo: 1u64 }
+        let eid: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:armor_stand", 0i32, near, 0.25f32, 1.975f32, 20.0f32)
+        marrow.sim_set_entity_uuid(sim, eid, .Some((u.hi, u.lo)))
+        let stateful: AccessoryStack = stack_of(h_gold, 1u32, 64u16)
+        stateful.meta_id = 77u32
+        sim_stand_put(u, "hat", stack_of(h_banner, 1u32, 16u16))
+        sim_stand_put(u, "ring", stateful)
+
+        // Open a viewer session carrying an apple so we verify it closes and refunds on break.
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            let pu: Uuid128 = player_uuid_of(mut sl[0u64], 901u32)
+            let sess: MenuSession = MenuSession {
+                player_id: 901u32, player_uuid: pu, target_uuid: u,
+                target_entity_bits: eid.bits, target_type_hash: prim.id_hash_full("minecraft:armor_stand"),
+                screen_rev: 1u32, carried: stack_of(h_apple, 1u32, 64u16),
+                craft: [stack_empty(); 4], craft_out: stack_empty(),
+                target_equip_mask: 0u8, target_equip: [stack_empty(); 6],
+                target_name: "", admin_override: false,
+            }
+            sl[0u64].sessions.push(move sess)
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+
+        // Let the first drop_item_ex succeed, then fail the second one.
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig { mask: marrow.SIM_FAULT_DROP_ITEM, skip: 1u16, count: 1u16 })
+        assert marrow.WorldWrite.entity_despawn(eid)
+        on_entity_track(sim_stand_track_ev(false, 901u32, eid, u, 0i32, near))
+        on_server_tick()
+
+        // Exactly 1 of the 2 items dropped; the other stayed in the holder (not voided).
+        let d1: Vec<marrow.SimDroppedItemEx> = marrow.sim_dropped_items_ex(sim)
+        assert d1.len() == 1u64
+        let has_b: bool = sim_stand_has(u, h_banner)
+        let has_g: bool = sim_stand_has(u, h_gold)
+        assert has_b != has_g
+        // Viewer session closed and carried apple refunded into player slot 0.
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].sessions.is_empty()
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+        assert marrow.WorldRead.player_slot_get(901u32, 0u16).key.bits == h_apple
+
+        // Next tick (fault cleared): only the remaining item drops, with no duplicate.
+        marrow.sim_clear_faults(sim)
+        on_server_tick()
+        let d2: Vec<marrow.SimDroppedItemEx> = marrow.sim_dropped_items_ex(sim)
+        assert d2.len() == 2u64
+        assert !sim_stand_has(u, h_banner)
+        assert !sim_stand_has(u, h_gold)
+        let saw_banner: u32 = 0u32
+        let saw_gold_meta: u32 = 0u32
+        for i in 0u64..d2.len() {
+            if d2[i].stack.key.bits == h_banner { saw_banner += 1u32 }
+            if d2[i].stack.key.bits == h_gold && d2[i].stack.aux_val == 77u64 { saw_gold_meta += 1u32 }
+        }
+        assert saw_banner == 1u32
+        assert saw_gold_meta == 1u32
+
+        // Further ticks drop nothing more and leave the watch queue empty.
+        on_server_tick()
+        assert marrow.sim_dropped_items_ex(sim).len() == 2u64
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].untracked_stands.is_empty()
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
