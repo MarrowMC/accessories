@@ -1868,6 +1868,7 @@ priv fn drain_s2c_packets(
     let ch: u64 = chan_s2c()
     let empty: [u8; 0] = []
     let processed: u32 = 0u32
+    let refresh_used_slots: bool = false
     while processed < 1024u32 {
         let want: u64 = match marrow.Net.peek(ch, mut empty) {
             .Some(meta) => {
@@ -1887,11 +1888,19 @@ priv fn drain_s2c_packets(
         let pu: u64 = plen.to_u64()
         if pu > MAX_S2C_BYTES || pu > want { continue }
         let .Some(pkt) = decode_s2c(st.s2c_buf.view_of()[0u64..pu]) else { continue }
-        apply_s2c_packet(mut st, move pkt)
+        if apply_s2c_packet(mut st, move pkt) {
+            refresh_used_slots = true
+        }
+    }
+    if refresh_used_slots {
+        // Coalesce bursts of global InvalidateCache packets into one tag probe per drain.
+        st_refresh_used_slots(mut st)
     }
 }
 
-priv fn apply_s2c_packet(mut st: LiveState, move pkt: S2cPacket) needs { marrow.Ui, marrow.Data } {
+/// Applies one decoded S2C packet. Returns `true` when global used-slot tags must be recomputed.
+priv fn apply_s2c_packet(mut st: LiveState, move pkt: S2cPacket) -> bool needs { marrow.Ui, marrow.Data } {
+    let need_tag_refresh: bool = false
     match move pkt {
         .SyncHolder { entity_id, is_self, holder } => {
             let u: Uuid128 = holder.uuid
@@ -1959,7 +1968,8 @@ priv fn apply_s2c_packet(mut st: LiveState, move pkt: S2cPacket) needs { marrow.
         },
         .InvalidateCache { entity_id } => {
             if entity_id == 0u32 {
-                st.catalog.tagged_used_slots.clear()
+                // On a remote server on_server_tick does not run, so recompute used slots after this drain.
+                need_tag_refresh = true
             } else if st.client_clear_eids.len() < 256u64 {
                 st.client_clear_eids.push(entity_id)
             }
@@ -1986,6 +1996,7 @@ priv fn apply_s2c_packet(mut st: LiveState, move pkt: S2cPacket) needs { marrow.
             st.client_render_dirty = true
         },
     }
+    need_tag_refresh
 }
 
 /// Client tick: decrements toast timer, hydrates catalog, handles deferred config-screen open,

@@ -561,3 +561,70 @@ test "used_slots_follow_item_tags" {
     }
     marrow.sim_close(move sim)
 }
+
+test "simhost_invalidate_cache_recomputes_used_slots" {
+    let sim = marrow.sim_new()
+    let h_gold: u64 = prim.id_hash_full("minecraft:gold_nugget")
+    let h_ring: u64 = prim.id_hash_full("ring")
+    let h_belt: u64 = prim.id_hash_full("belt")
+    let h_charm: u64 = prim.id_hash_full("charm")
+    let h_hat: u64 = prim.id_hash_full("hat")
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full("minecraft:item"), ["minecraft:air", "minecraft:gold_nugget"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "accessories:ring", [h_gold])
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let empty: [u8; 0] = []
+
+        // Single-entity untrack keeps global used slots intact and queues only that entity.
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "accessories:belt", [h_gold])
+        let p_one: Vec<u8> = encode_s2c(.InvalidateCache { entity_id: 42u32 })
+        marrow.sim_push_packet(sim, chan_s2c(), 0u32, p_one.view_of())
+        on_net_s2c()
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].catalog.tagged_used_slots.len() == 1u64
+            assert u64_slice_contains(sl[0u64].catalog.tagged_used_slots.view_of(), h_ring)
+            // Seed a stale slot entry to confirm global invalidation drops removed tags too.
+            sl[0u64].catalog.tagged_used_slots.push(h_hat)
+            sl[0u64].client_render_dirty = false
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+
+        // Global invalidation (entity_id == 0) recomputes used slots without on_server_tick.
+        let p_all: Vec<u8> = encode_s2c(.InvalidateCache { entity_id: 0u32 })
+        marrow.sim_push_packet(sim, chan_s2c(), 0u32, p_all.view_of())
+        on_net_s2c()
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].catalog.tagged_used_slots.len() == 2u64
+            assert u64_slice_contains(sl[0u64].catalog.tagged_used_slots.view_of(), h_ring)
+            assert u64_slice_contains(sl[0u64].catalog.tagged_used_slots.view_of(), h_belt)
+            assert !u64_slice_contains(sl[0u64].catalog.tagged_used_slots.view_of(), h_hat)
+            assert sl[0u64].client_render_dirty
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+
+        // A burst of global invalidations drains cleanly in one call with no reply spam.
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "accessories:charm", [h_gold])
+        for _i in 0u32..64u32 {
+            marrow.sim_push_packet(sim, chan_s2c(), 0u32, p_all.view_of())
+        }
+        on_net_s2c()
+        assert marrow.Net.peek(chan_s2c(), mut empty).is_none()
+        assert marrow.Net.peek(chan_c2s(), mut empty).is_none()
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].catalog.tagged_used_slots.len() == 3u64
+            assert u64_slice_contains(sl[0u64].catalog.tagged_used_slots.view_of(), h_charm)
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
