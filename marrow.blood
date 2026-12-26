@@ -6,7 +6,7 @@ Mod {
     version: "0.0.2"
     description: "Data-driven accessory slots, cosmetic armor and mount overrides, 3D worn rendering, and the accessories.api.v1 cross-mod service. Unofficial Marrow port of wisp-forest/accessories (1.4.3-beta)."
     side: .Both
-    sdk: "^0.3.8"
+    sdk: "^0.3.9"
     mc: ["26.4.1"]
     license: "MIT"
     icon: "assets/accessories/icon.png"

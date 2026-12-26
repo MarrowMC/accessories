@@ -285,36 +285,25 @@ pub fn item_catalog_refresh(mut cat: ItemCatalog, reg: SlotRegistry) -> bool nee
     cat.loaded
 }
 
+/// Returns `true` when the item tag has at least one member, without looking at each registered item.
+priv fn item_tag_has_members(tag_hash: u64) -> bool needs { marrow.Data } {
+    let empty: [u64; 0] = []
+    marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, tag_hash, mut empty) > 0i64
+}
+
 /// Recomputes `cat.tagged_used_slots` by checking which `SlotType` item tags have at least one member.
 pub fn item_catalog_refresh_used_slots(mut cat: ItemCatalog, reg: SlotRegistry) needs { marrow.Data } {
     cat.tagged_used_slots.clear()
     if cat.entries.is_empty() { return }
-    let h_any: u64 = prim.id_hash_full("accessories:any")
-    let h_all: u64 = prim.id_hash_full("accessories:all")
-    let any_hit: bool = false
-    for ei in 0u64..cat.entries.len() {
-        let rk: resource.ResourceKey = resource.key_from_bits(cat.entries[ei].hash)
-        if marrow.Data.tag_has(h_any, rk) || marrow.Data.tag_has(h_all, rk) {
-            any_hit = true
-            break
-        }
-    }
+    let any_hit: bool = item_tag_has_members(prim.id_hash_full("accessories:any"))
+        || item_tag_has_members(prim.id_hash_full("accessories:all"))
     let h_tag_pred: u64 = prim.id_hash_full(PRED_TAG)
     for ri in 0u64..reg.slots.len() {
         if !u64_slice_contains(reg.slots[ri].validator_hashes.view_of(), h_tag_pred) {
             continue
         }
-        if any_hit {
+        if any_hit || item_tag_has_members(reg.slots[ri].tag_hash) {
             cat.tagged_used_slots.push(reg.slots[ri].name_hash)
-            continue
-        }
-        let th: u64 = reg.slots[ri].tag_hash
-        for ei in 0u64..cat.entries.len() {
-            let rk: resource.ResourceKey = resource.key_from_bits(cat.entries[ei].hash)
-            if marrow.Data.tag_has(th, rk) {
-                cat.tagged_used_slots.push(reg.slots[ri].name_hash)
-                break
-            }
         }
     }
 }

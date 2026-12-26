@@ -535,3 +535,29 @@ test "simhost_s2c_drain_missing_state_burst_and_tick_sweep" {
     }
     marrow.sim_close(move sim)
 }
+
+test "used_slots_follow_item_tags" {
+    let sim = marrow.sim_new()
+    let h_gold: u64 = prim.id_hash_full("minecraft:gold_nugget")
+    let h_ring: u64 = prim.id_hash_full("ring")
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full("minecraft:item"), ["minecraft:air", "minecraft:gold_nugget"])
+    let reg: SlotRegistry = build_default_registry([], 1u64)
+    let cat: ItemCatalog = item_catalog_new()
+    provide { marrow.SimHost(sim) } {
+        // No tag has an item yet.
+        assert item_catalog_refresh(mut cat, reg)
+        assert cat.tagged_used_slots.is_empty()
+
+        // Only the slot whose tag got an item is used.
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "accessories:ring", [h_gold])
+        item_catalog_refresh_used_slots(mut cat, reg)
+        assert cat.tagged_used_slots.len() == 1u64
+        assert cat.tagged_used_slots[0u64] == h_ring
+
+        // An item in `#accessories:any` fits every slot that is checked by tag.
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "accessories:any", [h_gold])
+        item_catalog_refresh_used_slots(mut cat, reg)
+        assert cat.tagged_used_slots.len() > 1u64
+    }
+    marrow.sim_close(move sim)
+}
