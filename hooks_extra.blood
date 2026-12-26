@@ -52,6 +52,42 @@ pub struct PendingPlayerDeath {
     pub keep_acc: bool
 }
 
+/// An armor stand with equipped accessories that a player stopped tracking, or a confirmed
+/// dead non-player entity awaiting retry after a transient `WorldWrite.drop_item_ex` failure.
+@derive(Copy)
+pub struct UntrackedStand {
+    /// Persistent UUID of the entity.
+    pub uuid: Uuid128
+    /// Entity handle when tracking stopped or death occurred.
+    pub entity: ai.EntityId
+    /// Dimension of the entity.
+    pub dim: i32
+    /// Last known position of the entity.
+    pub pos: marrow.Vec3d
+    /// Server tick when tracking stopped.
+    pub since: u64
+    /// `true` once the entity is confirmed dead and only failed `drop_item_ex` slots remain.
+    pub drop_retry: bool
+    /// Consecutive ticks where `drop_item_ex` failed for remaining slots.
+    pub retry_count: u16
+}
+
+/// Ticks to keep watching an `UntrackedStand` that still exists while the entity mirror catches up.
+priv const UNTRACKED_ALIVE_TICKS: u64 = 20u64
+
+/// Ticks a stand must stay absent from a loaded chunk before counting as broken when no player is near.
+/// An unloading chunk can drop its entities before `WorldRead.is_loaded` flips to `false`.
+priv const UNTRACKED_GONE_TICKS: u64 = 100u64
+
+/// Horizontal distance in blocks at which a player always keeps a stand's chunk loaded (2 chunks).
+priv const UNTRACKED_NEAR_BLOCKS: f64 = 32.0f64
+
+/// Maximum consecutive retry ticks after `WorldWrite.drop_item_ex` fails before leaving items in the holder.
+priv const MAX_DROP_RETRY_TICKS: u16 = 200u16
+
+/// Horizontal coordinate bound guarding chunk-coordinate `f64` to `i32` conversion.
+priv const MAX_STAND_WORLD_COORD: f64 = 30_000_000.0f64
+
 /// Per-player fall-flying tick accumulator for 1-durability-per-20-ticks glider wear.
 @derive(Copy, Eq)
 pub struct FallFlyCounter {
@@ -93,6 +129,35 @@ pub fn remember_live_entity(mut st: LiveState, u: Uuid128, bits: u64) {
     if st.server_live_entities.len() < 1024u64 {
         st.server_live_entities.push((u, bits))
     }
+}
+
+/// Removes a tracked non-player entity entry for `u` when `bits == 0` or matches the stored handle.
+priv fn forget_live_entity(mut st: LiveState, u: Uuid128, bits: u64) {
+    let i: u64 = 0u64
+    while i < st.server_live_entities.len() {
+        if st.server_live_entities[i].0 == u {
+            if bits == 0u64 || st.server_live_entities[i].1 == bits {
+                let last: u64 = st.server_live_entities.len() - 1u64
+                if i != last { st.server_live_entities[i] = st.server_live_entities[last] }
+                let _ = try st.server_live_entities.pop()
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Returns the last remembered `entity.bits` for non-player UUID `u`, or `0`.
+@budget(max_heap_allocs: 0)
+priv fn find_live_entity_bits_by_uuid(st: LiveState, u: Uuid128) -> u64 {
+    let i: u64 = 0u64
+    while i < st.server_live_entities.len() {
+        if st.server_live_entities[i].0 == u {
+            return st.server_live_entities[i].1
+        }
+        i += 1u64
+    }
+    0u64
 }
 
 /// Finds an online player ID for `u`, or `0`.
@@ -1636,6 +1701,276 @@ priv fn entity_holds_totem(
     stack_is_totem(o)
 }
 
+/// Returns `true` when `h` contains at least one non-empty primary or cosmetic stack.
+@budget(max_heap_allocs: 0)
+priv fn holder_has_any_stack(h: EntityHolder) -> bool {
+    for ci in 0u64..h.containers.len() {
+        for si in 0u64..h.containers[ci].items.len() {
+            if !stack_is_empty(h.containers[ci].items[si]) { return true }
+        }
+        for si in 0u64..h.containers[ci].cosmetics.len() {
+            if !stack_is_empty(h.containers[ci].cosmetics[si]) { return true }
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pos_in_stand_bounds(pos: marrow.Vec3d) -> bool {
+    std.f64.is_finite(pos.x)
+        && std.f64.is_finite(pos.y)
+        && std.f64.is_finite(pos.z)
+        && pos.x >= -MAX_STAND_WORLD_COORD
+        && pos.x <= MAX_STAND_WORLD_COORD
+        && pos.z >= -MAX_STAND_WORLD_COORD
+        && pos.z <= MAX_STAND_WORLD_COORD
+}
+
+priv fn entity_is_alive(entity: ai.EntityId) -> bool needs { marrow.WorldRead } {
+    if entity.bits == 0u64 { return false }
+    match marrow.WorldRead.entity_get(entity) {
+        .Some(info) => (info.flags & marrow.ENTITY_FLAG_DEAD) == 0u32,
+        .None => false,
+    }
+}
+
+/// Closes any open `MenuSession`s viewing `target_uuid` (refunding carried and crafting stacks).
+priv fn close_sessions_targeting(
+    mut st: LiveState,
+    target_uuid: Uuid128,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let viewers: Vec<u32> = []
+    for i in 0u64..st.sessions.len() {
+        if st.sessions[i].target_uuid == target_uuid && st.sessions[i].player_uuid != target_uuid {
+            viewers.push(st.sessions[i].player_id)
+        }
+    }
+    for i in 0u64..viewers.len() {
+        close_player_session(mut st, viewers[i], true)
+    }
+}
+
+/// Drops one stack via lossless `WorldWrite.drop_item_ex`, returning `false` without spawning on failure.
+priv fn try_drop_stack_lossless(
+    mut cache: Mcp1Cache,
+    dim: i32,
+    pos: marrow.Vec3d,
+    s: AccessoryStack,
+) -> bool needs { marrow.WorldWrite } {
+    let out: AccessoryStack = s
+    out.meta_id = mcp1_sync_meta(mut cache, s.meta_id)
+    let vel: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }
+    marrow.WorldWrite.drop_item_ex(dim, pos, vel, stack_to_handle(out), 40i32)
+}
+
+/// Resolves and drops each primary and cosmetic slot of `holder` one by one.
+/// Clears a droppable slot only after `WorldWrite.drop_item_ex` succeeds, so a failed drop
+/// never voids items and a later retry never duplicates already-dropped slots.
+/// Returns `(mutated, any_drop_failed)`.
+priv fn drop_holder_death_slots_lossless(
+    mut st: LiveState,
+    hi: u64,
+    dim: i32,
+    pos: marrow.Vec3d,
+) -> (bool, bool) needs { marrow.WorldWrite } {
+    let mutated: bool = false
+    let any_failed: bool = false
+    let destroyed_inner: Vec<AccessoryStack> = []
+    for ci in 0u64..st.server_holders.holders[hi].containers.len() {
+        let sh: u64 = st.server_holders.holders[hi].containers[ci].slot_hash
+        let slot_rule: DropRule = match registry_find_slot(st.registry, sh) {
+            .Some(ri) => st.registry.slots[ri].drop_rule,
+            .None => .Default,
+        }
+        let n: u64 = st.server_holders.holders[hi].containers[ci].items.len()
+        for si in 0u64..n {
+            let it: AccessoryStack = st.server_holders.holders[hi].containers[ci].items[si]
+            if !stack_is_empty(it) && !stack_is_poisoned(it) && !stack_is_meta_unresolved(it) {
+                let (next_it, act) = resolve_one_death_stack(it, slot_rule, st.validators, mut st.comps, false, mut destroyed_inner)
+                if act == 0u8 {
+                    if si < st.server_holders.holders[hi].containers[ci].prev_items.len() {
+                        st.server_holders.holders[hi].containers[ci].prev_items[si] = stack_empty()
+                    }
+                } else if act == 1u8 {
+                    if try_drop_stack_lossless(mut st.mcp1, dim, pos, it) {
+                        st.server_holders.holders[hi].containers[ci].items[si] = next_it
+                        mutated = true
+                    } else {
+                        any_failed = true
+                    }
+                } else {
+                    st.server_holders.holders[hi].containers[ci].items[si] = next_it
+                    mutated = true
+                }
+            }
+            if si < st.server_holders.holders[hi].containers[ci].cosmetics.len() {
+                let cs: AccessoryStack = st.server_holders.holders[hi].containers[ci].cosmetics[si]
+                if !stack_is_empty(cs) && !stack_is_poisoned(cs) && !stack_is_meta_unresolved(cs) {
+                    let (next_cs, act) = resolve_one_death_stack(cs, slot_rule, st.validators, mut st.comps, false, mut destroyed_inner)
+                    if act == 1u8 {
+                        if try_drop_stack_lossless(mut st.mcp1, dim, pos, cs) {
+                            st.server_holders.holders[hi].containers[ci].cosmetics[si] = next_cs
+                            mutated = true
+                        } else {
+                            any_failed = true
+                        }
+                    } else if act == 2u8 {
+                        st.server_holders.holders[hi].containers[ci].cosmetics[si] = next_cs
+                        mutated = true
+                    }
+                }
+            }
+        }
+    }
+    if mutated {
+        st.server_holders.holders[hi].rev += 1u64
+        st.server_holders.holders[hi].dirty = true
+    }
+    (mutated, any_failed)
+}
+
+/// Marks a non-player holder as dead, closes viewer sessions, and drops its accessories unless a
+/// subscriber claims `API_EV_BEFORE_DEATH`. Returns `true` when at least one `drop_item_ex` call
+/// failed and its stack was kept in the holder for retry.
+priv fn drop_dead_entity_accessories(
+    mut st: LiveState,
+    hi: u64,
+    entity_id: u32,
+    dim: i32,
+    pos: marrow.Vec3d,
+    is_retry: bool,
+) -> bool needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let u: Uuid128 = st.server_holders.holders[hi].uuid
+    close_sessions_targeting(mut st, u)
+    if !is_retry {
+        st.server_holders.holders[hi].was_dead = true
+        let replies: Vec<u8> = emit_acc_event(API_EV_BEFORE_DEATH, encode_ev_before_death(u, false, false, false).view_of())
+        if any_reply_byte(replies.view_of(), 1u8) { return false }
+    }
+    let (mutated, any_failed) = drop_holder_death_slots_lossless(mut st, hi, dim, pos)
+    if !is_retry {
+        clear_entity_applied_attrs(mut st, entity_id, true)
+    }
+    if mutated || !is_retry {
+        send_holder_to_tracking_and_self(0u32, entity_id, dim, pos, st.server_holders.holders[hi], false)
+    }
+    if mutated {
+        marrow.Save.mark_dirty()
+    }
+    any_failed
+}
+
+priv fn player_near(dim: i32, pos: marrow.Vec3d, dist: f64) -> bool needs { marrow.WorldRead } {
+    let pids: [u32; 128] = [0u32; 128]
+    let pn: u32 = marrow.WorldRead.player_list(mut pids)
+    let lim: u64 = if pn.to_u64() < 128u64 { pn.to_u64() } else { 128u64 }
+    let dist_sq: f64 = dist * dist
+    for i in 0u64..lim {
+        let pid: u32 = pids[i]
+        if pid == 0u32 { continue }
+        if marrow.WorldRead.player_dim(pid) != dim { continue }
+        let p: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+        let dx: f64 = p.x - pos.x
+        let dz: f64 = p.z - pos.z
+        if dx * dx + dz * dz <= dist_sq { return true }
+    }
+    false
+}
+
+/// Drops accessories for armor stands that were removed without firing `on_living_death`, and
+/// retries any non-player death drops whose `WorldWrite.drop_item_ex` call failed transiently.
+/// Stands that remain alive, moved to a new live handle with the same UUID, or left with an
+/// unloaded chunk keep their accessories.
+pub fn drop_broken_stands(
+    mut st: LiveState,
+    tick: u64,
+) needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    if st.untracked_stands.is_empty() { return }
+    let list: Vec<UntrackedStand> = Vec.with_capacity<UntrackedStand>(st.untracked_stands.len())
+    for i in 0u64..st.untracked_stands.len() { list.push(st.untracked_stands[i]) }
+    st.untracked_stands.clear()
+    for i in 0u64..list.len() {
+        let us: UntrackedStand = list[i]
+        if us.drop_retry {
+            let .Some(hi) = holder_store_find(st.server_holders, us.uuid) else { continue }
+            if st.server_holders.holders[hi].load_failed || !pos_in_stand_bounds(us.pos) { continue }
+            let cx: i32 = std.f64.floor(us.pos.x / 16.0f64).to_i32()
+            let cz: i32 = std.f64.floor(us.pos.z / 16.0f64).to_i32()
+            if !marrow.WorldRead.is_loaded(us.dim, cx, cz) {
+                marrow.Core.log(.Warn, "[Accessories] Chunk unloaded before drop retry for (${us.uuid.hi}:${us.uuid.lo}); remaining items kept in holder.")
+                continue
+            }
+            let still_failed: bool = drop_dead_entity_accessories(
+                mut st, hi, (us.entity.bits & 0xFFFF_FFFFu64).to_u32(), us.dim, us.pos, true,
+            )
+            if still_failed {
+                if us.retry_count < MAX_DROP_RETRY_TICKS {
+                    let next_us: UntrackedStand = us
+                    next_us.retry_count += 1u16
+                    st.untracked_stands.push(next_us)
+                } else {
+                    marrow.Core.log(.Warn, "[Accessories] drop_item_ex kept failing for (${us.uuid.hi}:${us.uuid.lo}); remaining items kept in holder.")
+                }
+            }
+            continue
+        }
+        let age: u64 = if tick > us.since { tick - us.since } else { 0u64 }
+        if marrow.WorldRead.entity_get(us.entity) is .Some(einfo) {
+            if (einfo.flags & marrow.ENTITY_FLAG_DEAD) == 0u32 {
+                if age < UNTRACKED_ALIVE_TICKS {
+                    let next_us: UntrackedStand = us
+                    next_us.dim = einfo.dim
+                    next_us.pos = einfo.pos
+                    st.untracked_stands.push(next_us)
+                }
+                continue
+            }
+        }
+        let cur_bits: u64 = find_live_entity_bits_by_uuid(st, us.uuid)
+        if cur_bits != 0u64 && cur_bits != us.entity.bits && entity_is_alive(ai.EntityId { bits: cur_bits }) {
+            continue
+        }
+        if !pos_in_stand_bounds(us.pos) { continue }
+        let cx: i32 = std.f64.floor(us.pos.x / 16.0f64).to_i32()
+        let cz: i32 = std.f64.floor(us.pos.z / 16.0f64).to_i32()
+        if !marrow.WorldRead.is_loaded(us.dim, cx, cz) { continue }
+        if age < UNTRACKED_GONE_TICKS && !player_near(us.dim, us.pos, UNTRACKED_NEAR_BLOCKS) {
+            st.untracked_stands.push(us)
+            continue
+        }
+        let .Some(hi) = holder_store_find(st.server_holders, us.uuid) else { continue }
+        if st.server_holders.holders[hi].load_failed || st.server_holders.holders[hi].was_dead { continue }
+        forget_live_entity(mut st, us.uuid, us.entity.bits)
+        if !holder_has_any_stack(st.server_holders.holders[hi]) { continue }
+        let any_failed: bool = drop_dead_entity_accessories(
+            mut st, hi, (us.entity.bits & 0xFFFF_FFFFu64).to_u32(), us.dim, us.pos, false,
+        )
+        if any_failed {
+            let retry_us: UntrackedStand = us
+            retry_us.drop_retry = true
+            retry_us.retry_count = 1u16
+            st.untracked_stands.push(retry_us)
+        }
+    }
+}
+
+priv fn find_untracked_stand(st: LiveState, u: Uuid128) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.untracked_stands.len() {
+        if st.untracked_stands[i].uuid == u { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn forget_untracked_stand(mut st: LiveState, u: Uuid128) {
+    if find_untracked_stand(st, u) is .Some(i) {
+        let last: u64 = st.untracked_stands.len() - 1u64
+        if i != last { st.untracked_stands[i] = st.untracked_stands[last] }
+        let _ = try st.untracked_stands.pop()
+    }
+}
+
 priv fn st_on_living_death(
     mut st: LiveState,
     ev: marrow.LivingDeathEvent,
@@ -1706,16 +2041,14 @@ priv fn st_on_living_death(
         let u: Uuid128 = Uuid128 { hi: ehi, lo: elo }
         let .Some(hi) = holder_store_find(st.server_holders, u) else { return }
         if st.server_holders.holders[hi].load_failed || st.server_holders.holders[hi].was_dead { return }
-        st.server_holders.holders[hi].was_dead = true
-        let replies: Vec<u8> = emit_acc_event(API_EV_BEFORE_DEATH, encode_ev_before_death(u, false, false, false).view_of())
-        if !any_reply_byte(replies.view_of(), 1u8) {
-            let dr: DeathDropResult = resolve_death_drops(
-                mut st.server_holders.holders[hi], st.registry, st.validators, mut st.comps, false, false,
-            )
-            spawn_drops(mut st.mcp1, ev.dim, ev.pos, dr.dropped.view_of())
-            clear_entity_applied_attrs(mut st, eid_u32, true)
-            send_holder_to_tracking_and_self(0u32, eid_u32, ev.dim, ev.pos, st.server_holders.holders[hi], false)
-            marrow.Save.mark_dirty()
+        forget_untracked_stand(mut st, u)
+        forget_live_entity(mut st, u, ev.entity_id.bits)
+        let any_failed: bool = drop_dead_entity_accessories(mut st, hi, eid_u32, ev.dim, ev.pos, false)
+        if any_failed && pos_in_stand_bounds(ev.pos) && st.untracked_stands.len() < MAX_ENTITY_HOLDERS {
+            st.untracked_stands.push(UntrackedStand {
+                uuid: u, entity: ev.entity_id, dim: ev.dim, pos: ev.pos,
+                since: marrow.Core.tick(), drop_retry: true, retry_count: 1u16,
+            })
         }
         return
     }
@@ -1764,16 +2097,52 @@ pub fn on_entity_track(ev: marrow.EntityTrackEvent) needs { marrow.Core, marrow.
     let eid_u32: u32 = (ev.entity.bits & 0xFFFF_FFFFu64).to_u32()
     let u: Uuid128 = Uuid128 { hi: ev.uuid_hi, lo: ev.uuid_lo }
     if !ev.started {
-        if eid_u32 != ev.watcher_player_id && holder_store_find(sl[0u64].server_holders, u).is_some() {
-            send_s2c(ev.watcher_player_id, .InvalidateCache { entity_id: eid_u32 })
+        if eid_u32 != ev.watcher_player_id {
+            if holder_store_find(sl[0u64].server_holders, u) is .Some(hi) {
+                send_s2c(ev.watcher_player_id, .InvalidateCache { entity_id: eid_u32 })
+                if !ev.is_player
+                    && ev.entity_type_hash == prim.id_hash_full("minecraft:armor_stand")
+                    && !sl[0u64].server_holders.holders[hi].load_failed
+                    && !sl[0u64].server_holders.holders[hi].was_dead
+                    && holder_has_any_stack(sl[0u64].server_holders.holders[hi])
+                {
+                    let cur_bits: u64 = find_live_entity_bits_by_uuid(sl[0u64], u)
+                    let replaced_alive: bool = cur_bits != 0u64
+                        && cur_bits != ev.entity.bits
+                        && entity_is_alive(ai.EntityId { bits: cur_bits })
+                    if !replaced_alive {
+                        forget_untracked_stand(mut sl[0u64], u)
+                        if sl[0u64].untracked_stands.len() < MAX_ENTITY_HOLDERS {
+                            sl[0u64].untracked_stands.push(UntrackedStand {
+                                uuid: u, entity: ev.entity, dim: ev.dim, pos: ev.pos,
+                                since: marrow.Core.tick(), drop_retry: false, retry_count: 0u16,
+                            })
+                        }
+                    }
+                }
+            }
         }
         return
     }
     if !ev.is_player {
+        let cancel_watch: bool = match find_untracked_stand(sl[0u64], u) {
+            .Some(ui) => !sl[0u64].untracked_stands[ui].drop_retry
+                || (sl[0u64].untracked_stands[ui].entity.bits != ev.entity.bits && entity_is_alive(ev.entity)),
+            .None => false,
+        }
+        if cancel_watch {
+            forget_untracked_stand(mut sl[0u64], u)
+        }
         remember_live_entity(mut sl[0u64], u, ev.entity.bits)
     }
     let .Some(hi) = holder_store_find(sl[0u64].server_holders, u) else { return }
     if !ev.is_player {
+        if sl[0u64].server_holders.holders[hi].was_dead
+            && find_untracked_stand(sl[0u64], u).is_none()
+            && entity_is_alive(ev.entity)
+        {
+            sl[0u64].server_holders.holders[hi].was_dead = false
+        }
         reconcile_holder_effects(mut sl[0u64], hi, eid_u32, false, false, false)
     }
     st_send_holder_mcp1(mut sl[0u64], ev.watcher_player_id, ev.dim, ev.pos, hi, false)
