@@ -27,6 +27,12 @@ pub const ACC_COMP_WIRE_VER: u8 = 1u8
 /// Maximum `MCP1` payload cached per unique `meta_id` (32 KiB keeps `.msav` and `S2C` well under 60 KiB).
 pub const MAX_CACHED_MCP1_BYTES: u64 = 32_768u64
 
+/// Maximum combined `MCP1` table bytes saved per holder (including 8-byte per-entry headers).
+pub const MAX_SAVED_MCP1_BYTES: u64 = 48_000u64
+
+/// Maximum distinct `MCP1` entries embedded in one holder's `.msav` payload.
+pub const MAX_SAVED_MCP1_ENTRIES: u64 = 256u64
+
 /// Maximum unique `MCP1` entries retained in `Mcp1Cache`.
 pub const MAX_MCP1_CACHE_ENTRIES: u64 = 1024u64
 
@@ -300,6 +306,160 @@ pub fn mcp1_collect_for_holder(
     out
 }
 
+@budget(max_heap_allocs: 0)
+priv fn saved_mcp1_has(saved: [SavedMcp1Entry], meta_id: u32) -> bool {
+    for i in 0u64..saved.len() {
+        if saved[i].meta_id == meta_id { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stack_is_unsaved(st: AccessoryStack, saved: [SavedMcp1Entry]) -> bool {
+    if stack_is_empty(st) || st.meta_id == 0u32 || stack_is_meta_unresolved(st) {
+        return false
+    }
+    !saved_mcp1_has(saved, st.meta_id)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn holder_unsaved_item_count(h: EntityHolder, saved: [SavedMcp1Entry]) -> u64 {
+    let total: u64 = 0u64
+    for ci in 0u64..h.containers.len() {
+        for si in 0u64..h.containers[ci].items.len() {
+            let s: AccessoryStack = h.containers[ci].items[si]
+            if stack_is_unsaved(s, saved) { total += s.count.to_u64() }
+        }
+        for si in 0u64..h.containers[ci].cosmetics.len() {
+            let s: AccessoryStack = h.containers[ci].cosmetics[si]
+            if stack_is_unsaved(s, saved) { total += s.count.to_u64() }
+        }
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn holder_meta_item_count(h: EntityHolder, meta_id: u32) -> u64 {
+    let total: u64 = 0u64
+    for ci in 0u64..h.containers.len() {
+        for si in 0u64..h.containers[ci].items.len() {
+            let s: AccessoryStack = h.containers[ci].items[si]
+            if !stack_is_empty(s) && !stack_is_meta_unresolved(s) && s.meta_id == meta_id {
+                total += s.count.to_u64()
+            }
+        }
+        for si in 0u64..h.containers[ci].cosmetics.len() {
+            let s: AccessoryStack = h.containers[ci].cosmetics[si]
+            if !stack_is_empty(s) && !stack_is_meta_unresolved(s) && s.meta_id == meta_id {
+                total += s.count.to_u64()
+            }
+        }
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn holder_adds_any_meta_items(prev: EntityHolder, next: EntityHolder) -> bool {
+    for ci in 0u64..next.containers.len() {
+        for si in 0u64..next.containers[ci].items.len() {
+            let s: AccessoryStack = next.containers[ci].items[si]
+            if !stack_is_empty(s) && s.meta_id != 0u32 && !stack_is_meta_unresolved(s) {
+                if holder_meta_item_count(next, s.meta_id) > holder_meta_item_count(prev, s.meta_id) {
+                    return true
+                }
+            }
+        }
+        for si in 0u64..next.containers[ci].cosmetics.len() {
+            let s: AccessoryStack = next.containers[ci].cosmetics[si]
+            if !stack_is_empty(s) && s.meta_id != 0u32 && !stack_is_meta_unresolved(s) {
+                if holder_meta_item_count(next, s.meta_id) > holder_meta_item_count(prev, s.meta_id) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn unsaved_stack_allowed(
+    s: AccessoryStack,
+    prev: EntityHolder,
+    next: EntityHolder,
+    prev_saved: [SavedMcp1Entry],
+    next_saved: [SavedMcp1Entry],
+    adds_meta: bool,
+) -> bool {
+    if !stack_is_unsaved(s, next_saved) { return true }
+    // Refuse adding a new unsaved meta_id (including swapping A for B) or stacking more copies of one.
+    if holder_meta_item_count(next, s.meta_id) > holder_meta_item_count(prev, s.meta_id) {
+        return false
+    }
+    // Refuse adding a new meta_id that pushes a previously saved stack out of the save budget.
+    if adds_meta && saved_mcp1_has(prev_saved, s.meta_id) {
+        return false
+    }
+    true
+}
+
+/// Counts primary and cosmetic stacks in `h` whose `MCP1` component data cannot be saved.
+pub fn holder_unsaved_stacks(mut cache: Mcp1Cache, h: EntityHolder) -> u32 needs { marrow.WorldRead } {
+    let saved: Vec<SavedMcp1Entry> = mcp1_collect_for_holder(mut cache, h)
+    let n: u32 = 0u32
+    for ci in 0u64..h.containers.len() {
+        for si in 0u64..h.containers[ci].items.len() {
+            if stack_is_unsaved(h.containers[ci].items[si], saved.view_of()) { n += 1u32 }
+        }
+        for si in 0u64..h.containers[ci].cosmetics.len() {
+            if stack_is_unsaved(h.containers[ci].cosmetics[si], saved.view_of()) { n += 1u32 }
+        }
+    }
+    n
+}
+
+/// Returns `false` when changing `prev` to `next` introduces unsavable component data, evicts a
+/// previously saved stack from the `MCP1` budget, or pushes the holder over `MAX_SAVE_BLOB_BYTES`.
+/// Unequipping or rearranging already-worn oversized items remains allowed.
+pub fn holder_change_fits_save(mut cache: Mcp1Cache, prev: EntityHolder, next: EntityHolder) -> bool needs { marrow.WorldRead } {
+    let next_saved: Vec<SavedMcp1Entry> = mcp1_collect_for_holder(mut cache, next)
+    let next_unsaved: u64 = holder_unsaved_item_count(next, next_saved.view_of())
+    let next_env_ok: bool = encode_holder_envelope(next, 0u64, next_saved.view_of()).is_some()
+    if next_unsaved == 0u64 && next_env_ok {
+        return true
+    }
+    let prev_saved: Vec<SavedMcp1Entry> = mcp1_collect_for_holder(mut cache, prev)
+    if !next_env_ok {
+        if encode_holder_envelope(prev, 0u64, prev_saved.view_of()).is_some() {
+            return false
+        }
+        let next_len: u64 = encode_holder_payload(next, false, next_saved.view_of()).len()
+        let prev_len: u64 = encode_holder_payload(prev, false, prev_saved.view_of()).len()
+        if next_len > prev_len {
+            return false
+        }
+    }
+    if next_unsaved > 0u64 {
+        let prev_unsaved: u64 = holder_unsaved_item_count(prev, prev_saved.view_of())
+        if next_unsaved > prev_unsaved {
+            return false
+        }
+        let adds_meta: bool = holder_adds_any_meta_items(prev, next)
+        for ci in 0u64..next.containers.len() {
+            for si in 0u64..next.containers[ci].items.len() {
+                if !unsaved_stack_allowed(next.containers[ci].items[si], prev, next, prev_saved.view_of(), next_saved.view_of(), adds_meta) {
+                    return false
+                }
+            }
+            for si in 0u64..next.containers[ci].cosmetics.len() {
+                if !unsaved_stack_allowed(next.containers[ci].cosmetics[si], prev, next, prev_saved.view_of(), next_saved.view_of(), adds_meta) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
 priv fn collect_one_mcp1(
     mut cache: Mcp1Cache,
     st: AccessoryStack,
@@ -309,11 +469,15 @@ priv fn collect_one_mcp1(
     if stack_is_empty(st) || st.meta_id == 0u32 || st.meta_id == META_ID_INVALID || stack_is_meta_unresolved(st) {
         return
     }
+    if out.len() >= MAX_SAVED_MCP1_ENTRIES { return }
     for i in 0u64..out.len() {
         if out[i].meta_id == st.meta_id { return }
     }
     if mcp1_export_bytes(mut cache, st.meta_id) is .Some(raw) {
-        if total_bytes + raw.len() + 8u64 <= 48_000u64 {
+        if raw.len() <= MAX_CACHED_MCP1_BYTES
+            && component.is_valid_canonical_patch(raw.view_of())
+            && total_bytes + raw.len() + 8u64 <= MAX_SAVED_MCP1_BYTES
+        {
             total_bytes += raw.len() + 8u64
             out.push(SavedMcp1Entry { meta_id: st.meta_id, bytes: move raw })
         }
