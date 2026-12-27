@@ -2,6 +2,19 @@
 
 All notable changes to the unofficial Marrow port of Accessories are documented here.
 
+## 2026-12-27 v0.0.3
+
+### Highlights
+
+- Banners and other Minecraft items can be put on with a right click again on Marrow `v0.3.17` and newer. ([#15](https://github.com/MarrowMC/accessories/pull/15))
+- Accessories drop when an armor stand that wears them breaks. ([#13](https://github.com/MarrowMC/accessories/pull/13))
+- Empty accessory slots stay visible after `/reload` on a server. ([#12](https://github.com/MarrowMC/accessories/pull/12))
+- Items with too much data to fit in the save are refused, so they are no longer lost. ([#14](https://github.com/MarrowMC/accessories/pull/14))
+- Removed a regular stutter in worlds with many items. ([#5](https://github.com/MarrowMC/accessories/pull/5))
+- Requires Marrow `v0.3.17`.
+
+**Full Changelog**: https://github.com/MarrowMC/accessories/compare/v0.0.2...v0.0.3
+
 ## 2026-12-26 v0.0.2
 
 ### Highlights
