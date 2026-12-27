@@ -6,7 +6,7 @@ Mod {
     version: "0.0.2"
     description: "Data-driven accessory slots, cosmetic armor and mount overrides, 3D worn rendering, and the accessories.api.v1 cross-mod service. Unofficial Marrow port of wisp-forest/accessories (1.4.3-beta)."
     side: .Both
-    sdk: "^0.3.9"
+    sdk: "^0.3.17"
     mc: ["26.4.1"]
     license: "MIT"
     icon: "assets/accessories/icon.png"
@@ -36,6 +36,26 @@ Mod {
         "accessories.decode_api_response"
     ]
     caps: [.Render, .WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
+    item_uses: [
+        "minecraft:white_banner",
+        "minecraft:orange_banner",
+        "minecraft:magenta_banner",
+        "minecraft:light_blue_banner",
+        "minecraft:yellow_banner",
+        "minecraft:lime_banner",
+        "minecraft:pink_banner",
+        "minecraft:gray_banner",
+        "minecraft:light_gray_banner",
+        "minecraft:cyan_banner",
+        "minecraft:purple_banner",
+        "minecraft:blue_banner",
+        "minecraft:brown_banner",
+        "minecraft:green_banner",
+        "minecraft:red_banner",
+        "minecraft:black_banner",
+        "minecraft:elytra",
+        "minecraft:totem_of_undying"
+    ]
     hooks: [
         .Init,
         .Shutdown,
