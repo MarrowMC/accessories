@@ -11,6 +11,7 @@ All notable changes to the unofficial Marrow port of Accessories are documented 
 - Empty accessory slots stay visible after `/reload` on a server. ([#12](https://github.com/MarrowMC/accessories/pull/12))
 - Items with too much data to fit in the save are refused, so they are no longer lost. ([#14](https://github.com/MarrowMC/accessories/pull/14))
 - Removed a regular stutter in worlds with many items. ([#5](https://github.com/MarrowMC/accessories/pull/5))
+- Effects of accessories show or hide their icon as the item says. ([#18](https://github.com/MarrowMC/accessories/pull/18))
 - Requires Marrow `v0.3.17`.
 
 **Full Changelog**: https://github.com/MarrowMC/accessories/compare/v0.0.2...v0.0.3
