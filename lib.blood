@@ -1219,7 +1219,7 @@ pub fn on_server_tick() needs { marrow.Core, marrow.Save, marrow.Assets, marrow.
             for ei in 0u64..en {
                 let eff: CompMobEffectEntry = due_effs[ei]
                 let dur: i32 = if eff.duration_ticks <= 0i32 { 220i32 } else { eff.duration_ticks }
-                let _ = marrow.WorldWrite.player_effect(pid.to_u64(), eff.effect_hash, dur, eff.amplifier, false, eff.show_particles)
+                let _ = marrow.WorldWrite.entity_effect_ex(pid.to_u64(), eff.effect_hash, dur, eff.amplifier, mob_effect_apply_flags(eff))
             }
         }
     }
@@ -1236,13 +1236,19 @@ pub fn on_server_tick() needs { marrow.Core, marrow.Save, marrow.Assets, marrow.
                     for ei in 0u64..en {
                         let eff: CompMobEffectEntry = due_effs[ei]
                         let dur: i32 = if eff.duration_ticks <= 0i32 { 220i32 } else { eff.duration_ticks }
-                        let _ = marrow.WorldWrite.player_effect(eid_u32.to_u64(), eff.effect_hash, dur, eff.amplifier, false, eff.show_particles)
+                        let _ = marrow.WorldWrite.entity_effect_ex(eid_u32.to_u64(), eff.effect_hash, dur, eff.amplifier, mob_effect_apply_flags(eff))
                     }
                 }
             }
         }
         li += 1u64
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mob_effect_apply_flags(eff: CompMobEffectEntry) -> u8 {
+    (if eff.show_particles { marrow.EFFECT_APPLY_SHOW_PARTICLES } else { 0u8 })
+        | (if eff.show_icon { marrow.EFFECT_APPLY_SHOW_ICON } else { 0u8 })
 }
 
 /// Handles right-click quick-equip from hand for both vanilla and Marrow items (`HOOK_ITEM_ACTION`).
