@@ -1114,3 +1114,122 @@ test "simhost_oversized_item_conserved_across_equip_paths" {
     }
     marrow.sim_close(move sim)
 }
+
+priv fn sim_find_effect_ex(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    entity_id: u64,
+    effect_hash: u64,
+) -> Option<marrow.SimEntityEffectEx> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.SimEntityEffectEx>>(
+        sim,
+        |mut st: marrow.SimState| -> Option<marrow.SimEntityEffectEx> {
+            let i: u64 = 0u64
+            while i < st.entity_combat.entity_effects_ex.len() {
+                let cur: marrow.SimEntityEffectEx = st.entity_combat.entity_effects_ex[i]
+                if cur.entity_id == entity_id && cur.effect_hash == effect_hash {
+                    return .Some(cur)
+                }
+                i += 1u64
+            }
+            .None
+        },
+    )
+}
+
+test "simhost_mob_effects_independent_show_icon" {
+    let sim = marrow.sim_new()
+    let pid: u32 = 42u32
+    let origin: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let _peid = marrow.sim_add_player(sim, pid, 0i32, origin)
+    let vit: marrow.PlayerVitals = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.max_health = 20.0f32
+    vit.game_mode = marrow.GAME_MODE_SURVIVAL
+    marrow.sim_set_player_vitals(sim, pid, .Some(vit))
+
+    let stand_eid: ai.EntityId = marrow.sim_add_entity(
+        sim, "minecraft:armor_stand", 0i32,
+        marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 },
+        0.25f32, 1.975f32, 20.0f32,
+    )
+    let stand_u32: u32 = (stand_eid.bits & 0xFFFF_FFFFu64).to_u32()
+    assert stand_u32 != 0u32 && stand_u32 != pid
+    let stand_u: Uuid128 = Uuid128 { hi: 99u64, lo: 17u64 }
+
+    let h_banner: u64 = prim.id_hash_full("minecraft:red_banner")
+    let h_speed: u64 = prim.id_hash_full("minecraft:speed")
+    let h_haste: u64 = prim.id_hash_full("minecraft:haste")
+    let h_luck: u64 = prim.id_hash_full("minecraft:luck")
+    let h_glow: u64 = prim.id_hash_full("minecraft:glowing")
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full("minecraft:item"), ["minecraft:air", "minecraft:red_banner"])
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+
+        let ac: AccessoryComponents = accessory_components_empty(0u32)
+        // All 4 (show_particles, show_icon) combinations, plus duration <= 0 fallback to 220 ticks.
+        ac.mob_effects.push(CompMobEffectEntry {
+            effect_hash: h_speed, duration_ticks: 200i32, apply_delay_ticks: 1u32,
+            amplifier: 1u8, show_particles: false, show_icon: true,
+        })
+        ac.mob_effects.push(CompMobEffectEntry {
+            effect_hash: h_haste, duration_ticks: 160i32, apply_delay_ticks: 1u32,
+            amplifier: 0u8, show_particles: true, show_icon: false,
+        })
+        ac.mob_effects.push(CompMobEffectEntry {
+            effect_hash: h_luck, duration_ticks: -1i32, apply_delay_ticks: 1u32,
+            amplifier: 2u8, show_particles: false, show_icon: false,
+        })
+        ac.mob_effects.push(CompMobEffectEntry {
+            effect_hash: h_glow, duration_ticks: 80i32, apply_delay_ticks: 1u32,
+            amplifier: 0u8, show_particles: true, show_icon: true,
+        })
+
+        let cid: u32 = 0u32
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            cid = component_store_insert(mut sl[0u64].comps, move ac)
+            let st_item: AccessoryStack = stack_of(h_banner, 1u32, 16u16)
+            st_item.comp_id = cid
+            let pu: Uuid128 = player_uuid_of(mut sl[0u64], pid)
+            let evicted: Vec<AccessoryStack> = []
+            if ensure_holder_synced(mut sl[0u64], pu, prim.id_hash_full("minecraft:player"), mut evicted) is .Some(hi) {
+                if holder_find_container(sl[0u64].server_holders.holders[hi], prim.id_hash_full("hat")) is .Some(ci) {
+                    sl[0u64].server_holders.holders[hi].containers[ci].items[0u64] = st_item
+                }
+            }
+            sl[0u64].server_live_entities.push((stand_u, stand_eid.bits))
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        }
+        assert cid != 0u32
+        let stand_item: AccessoryStack = stack_of(h_banner, 1u32, 16u16)
+        stand_item.comp_id = cid
+        sim_stand_put(stand_u, "hat", stand_item)
+
+        on_server_tick()
+
+        let targets: [u64; 2] = [pid.to_u64(), stand_u32.to_u64()]
+        for ti in 0u64..2u64 {
+            let tid: u64 = targets[ti]
+            let .Some(e_sp) = sim_find_effect_ex(sim, tid, h_speed) else { assert false; return }
+            assert e_sp.duration_ticks == 200i32 && e_sp.amplifier == 1u8
+            assert e_sp.flags == marrow.EFFECT_APPLY_SHOW_ICON
+
+            let .Some(e_ha) = sim_find_effect_ex(sim, tid, h_haste) else { assert false; return }
+            assert e_ha.duration_ticks == 160i32 && e_ha.amplifier == 0u8
+            assert e_ha.flags == marrow.EFFECT_APPLY_SHOW_PARTICLES
+
+            let .Some(e_lu) = sim_find_effect_ex(sim, tid, h_luck) else { assert false; return }
+            assert e_lu.duration_ticks == 220i32 && e_lu.amplifier == 2u8
+            assert e_lu.flags == 0u8
+
+            let .Some(e_gl) = sim_find_effect_ex(sim, tid, h_glow) else { assert false; return }
+            assert e_gl.duration_ticks == 80i32 && e_gl.amplifier == 0u8
+            assert e_gl.flags == (marrow.EFFECT_APPLY_SHOW_PARTICLES | marrow.EFFECT_APPLY_SHOW_ICON)
+        }
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}

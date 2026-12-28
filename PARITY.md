@@ -35,13 +35,13 @@
 | `VAL-01` | `ValidationState` + `ActionResponse` + `ReasonCode` | `api/action/*` (PR #375) | `done` | Zero-alloc `@budget(max_heap_allocs: 0)` evaluation. |
 | `VAL-02` | `accessories:all`, `accessories:none` | `SlotValidatorRegistry` | `done` | Exact semantics. |
 | `VAL-03` | `accessories:tag` (`#accessories:<slot>`, `#<ns>:<slot>`, `#accessories:any`, `#accessories:all`) | `SlotValidatorRegistry` | `done` | Live `Data.tag_has` + pure `ValidatorTable`. |
-| `VAL-04` | `accessories:component` (`valid_slots`, `invalid_slots`, `any`) | `SlotValidatorRegistry` | `done` | Explicit `invalid_slots` takes precedence over `tag`. Live item-stack read awaits `GAP-ACC-08`. |
-| `VAL-05` | `accessories:attribute` (`used_in_slot_validation`) | `SlotValidatorRegistry` | `done` | Pure logic done; live item-stack read awaits `GAP-ACC-08`. |
+| `VAL-04` | `accessories:component` (`valid_slots`, `invalid_slots`, `any`) | `SlotValidatorRegistry` | `done` | Explicit `invalid_slots` takes precedence over `tag`; reads decoded `MCP1` item-stack components from `ComponentStore`. |
+| `VAL-05` | `accessories:attribute` (`used_in_slot_validation`) | `SlotValidatorRegistry` | `done` | Reads `used_in_slot_validation` from decoded `MCP1` `accessories:attributes` entries in `ComponentStore`. |
 | `VAL-06` | `accessories:elytra_item` (config + `#accessories:valid_glider_equip`) | `VanillaItemPredicates` | `done` | Maps `marrow.ITEM_FLAG_GLIDER` to `STACK_FLAG_GLIDER` alongside `minecraft:elytra`, `#accessories:valid_glider_equip`, and config. |
 | `VAL-07` | `accessories:totem_item` (config + `#accessories:valid_totem_equip`) | `VanillaItemPredicates` | `done` | Maps `marrow.ITEM_FLAG_DEATH_PROTECTION` to `STACK_FLAG_DEATH_PROTECTION` (fixes upstream PR #375 inverted guard). |
 | `VAL-08` | `accessories:banner_item` (`#minecraft:banners` + config) | `VanillaItemPredicates` | `done` | All 16 vanilla banners + `#minecraft:banners` tag. |
 | `VAL-09` | `accessories_cosmetics:{head,chest,legs,feet,animal_body,saddle}` | `ArmorSlotTypes` | `done` | Uses `ItemDetails` `ITEM_EQUIP_*` (`#435`). |
-| `VAL-10` | `accessories:entity_based` / custom predicate rules | `EntitySlotValidator` | `done` | Table-driven in `ValidatorTable`; cross-mod registration awaits `GAP-ACC-01`. |
+| `VAL-10` | `accessories:entity_based` / custom predicate rules | `EntitySlotValidator` | `done` | Table-driven in `ValidatorTable`. Cross-mod registration uses declarative `AccessorySpec` via `accessories.api.v1` (`API_OP_REGISTER_SPEC`); arbitrary cross-mod predicate callbacks are outside Marrow's sandboxed IPC contract. |
 | `VAL-11` | `Curse of Binding` (`minecraft:binding_curse`) unequip lock | `Accessory.canUnequip` | `done` | Blocks Survival/Adventure unequip/swap/drop; allows Creative; ignores `STORED_ENCHANTMENTS` on `enchanted_book`. Custom `PREVENT_ARMOR_CHANGE` enchantments tracked under `ENCH-03`. |
 
 ## 3. Containers, Equipping, Death Rules & Data Components
@@ -64,7 +64,7 @@
 | `COMP-03` | `accessories:attributes` | `AccessoryItemAttributeModifiers` | `done` | Encoded/decoded under canonical `MCP1` key `accessories:attributes`, collected recursively, and applied via `WorldWrite.entity_attr_modifier_set`. |
 | `COMP-04` | `accessories:stack_settings` | `AccessoryStackSettings` | `done` | Encoded/decoded under canonical `MCP1` key `accessories:stack_settings` and enforced in `accessory_max_stack`. |
 | `COMP-05` | `accessories:custom_renderer` | `AccessoryCustomRendererComponent` | `done` | Encoded/decoded under canonical `MCP1` key `accessories:custom_renderer` and consumed by `build_entity_attachments`. |
-| `COMP-06` | `accessories:mob_effects` | `AccessoryMobEffectsComponent` | `done` | Encoded/decoded under canonical `MCP1` key `accessories:mob_effects` and applied on tick to players and tracked non-player `LivingEntity`s via `WorldWrite.player_effect` (host 5-arg `MobEffectInstance` mirrors `show_particles` for `show_icon`). |
+| `COMP-06` | `accessories:mob_effects` | `AccessoryMobEffectsComponent` | `done` | Encoded/decoded under canonical `MCP1` key `accessories:mob_effects` and applied on tick to players and tracked non-player `LivingEntity`s via `WorldWrite.entity_effect_ex` with independent `EFFECT_APPLY_SHOW_PARTICLES` and `EFFECT_APPLY_SHOW_ICON` flags. |
 | `ATTR-01` | Apply/remove live `AttributeInstance` modifiers on equip/unequip/respawn | `AccessoryAttributeLogic` | `done` | Applied and removed as transient modifiers via `WorldWrite.entity_attr_modifier_set/remove` (plus transient `SlotModifier`s for `accessories:<slot>`). |
 | `ADV-01` | `accessories:equip_accessory` & `accessories:unequip_accessory` triggers | `AccessoryChangedCriterion` | `done` | Registered via `ContentPackBuilder.add_criterion_trigger` (`equip_accessory`, `unequip_accessory`) and fired in `reconcile_holder_effects` via `WorldWrite.trigger_criterion`. |
 
@@ -90,7 +90,7 @@
 
 | ID | Surface | Upstream Reference | Status | Notes |
 | --- | --- | --- | --- | --- |
-| `GUI-01` | 8x8 toggle button on `InventoryScreen` `(66,8)` & `CreativeModeInventoryScreen` inv tab `(96,6)` + recipe-book shift + JEI exclusion | `AccessoriesClient.initLayer` | `done` | Verified live at `1280x720` and `3440x1440`. (Minor stratum polish under vanilla tooltips tracked in `GAP-CS-8`.) |
+| `GUI-01` | 8x8 toggle button on `InventoryScreen` `(66,8)` & `CreativeModeInventoryScreen` inv tab `(96,6)` + recipe-book shift + JEI exclusion | `AccessoriesClient.initLayer` | `done` | Verified live at `1280x720` and `3440x1440`; rendered in `HUD_PHASE_CONTAINER_WIDGETS` under carried items and vanilla tooltips. |
 | `GUI-02` | 8x8 toggle button on `HorseInventoryScreen` `(69,18)` | `AccessoriesScreenTransitionHelper` | `done` | Detects `MENU_SCREEN_FLAG_MOUNT` at default `(69, 18)` and opens `Ui.menu_mount_entity()`'s `AccessoriesScreen`; drawn in `HUD_PHASE_CONTAINER_WIDGETS` below vanilla tooltips. |
 | `GUI-03` | Back button returns to `InventoryScreen` / previous screen when `backButtonClosesScreen == false` | `AccessoriesScreenTransitionHelper.openPrevScreen` | `done` | Calls `Ui.open_vanilla_screen` (`VANILLA_SCREEN_INVENTORY`, `CREATIVE_OR_INVENTORY`, or `RETURN_PARENT` for mounts) with `ScreenClose { keep_client_screen: true }`. |
 | `GUI-04` | `prioritizeCreativeScreen` opens vanilla creative inventory on keybind | `AccessoriesClient.handleKeyMappings` | `done` | Calls `Ui.open_vanilla_screen(VANILLA_SCREEN_CREATIVE_OR_INVENTORY)` when `prioritize_creative_screen` is enabled in Creative mode. |
